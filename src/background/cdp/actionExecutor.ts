@@ -944,6 +944,18 @@ export async function executeMacroBatch(options: ExecuteMacroOptions): Promise<M
 
             if (inViewport) {
               await dispatchTrustedClick(tabId, coords.cx, coords.cy);
+              // Self-heal if browser zoom (!= 100%) or fullscreen resize caused CDP coords to miss
+              if (beforeSig) {
+                await sleep(140, signal);
+                const midSig = await capturePageSignature(tabId, targetEl);
+                const midEffect = comparePageSignatures(beforeSig, midSig);
+                if (midEffect.effect === 'no_change') {
+                  const healed = await dispatchDomClickFallback(tabId, targetEl!, null, coords);
+                  if (healed) {
+                    clickFallbackUsed = true;
+                  }
+                }
+              }
             } else {
               const fallbackOk = await dispatchDomClickFallback(tabId, targetEl!, null, coords);
               clickFallbackUsed = true;

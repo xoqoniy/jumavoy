@@ -679,13 +679,35 @@ function collectSingleFrameScript(): SingleFrameRawPayload {
       else if (roleAttr === 'tab') role = 'tab';
 
       if (!role) continue;
-      if (role !== 'file' && !isVisible(el)) continue;
 
-      const r = el.getBoundingClientRect();
+      let targetRectEl: Element = el;
+      let boundLabelText = '';
+      if (role === 'radio' || role === 'checkbox') {
+        if (!isVisible(el)) {
+          const idAttr = el.getAttribute('id');
+          const associatedLabel =
+            el.closest('label') ||
+            (idAttr ? document.querySelector(`label[for="${CSS.escape(idAttr)}"]`) : null);
+          if (associatedLabel && isVisible(associatedLabel)) {
+            targetRectEl = associatedLabel;
+            boundLabelText = cleanText(
+              (associatedLabel as HTMLElement).innerText || associatedLabel.textContent,
+              56
+            );
+          } else {
+            continue;
+          }
+        }
+      } else if (role !== 'file' && !isVisible(el)) {
+        continue;
+      }
+
+      const r = targetRectEl.getBoundingClientRect();
       if (role !== 'file' && (r.bottom < -80 || r.top > vh + 120)) continue;
 
       const label = cleanText(
         el.getAttribute('aria-label') ||
+          boundLabelText ||
           el.getAttribute('placeholder') ||
           el.getAttribute('title') ||
           (el as HTMLElement).innerText ||
@@ -1113,7 +1135,7 @@ export async function scrollElementInFrameAndGetTopRect(
 
         const candidates = Array.from(
           document.querySelectorAll(
-            'button, a, input, select, textarea, [role="button"], [role="link"], [role="tab"], [role="option"], [role="checkbox"], [role="radio"], [role="switch"]'
+            'button, a, label, input, select, textarea, [role="button"], [role="link"], [role="tab"], [role="option"], [role="checkbox"], [role="radio"], [role="switch"]'
           )
         );
 
@@ -1650,7 +1672,7 @@ export async function fallbackDomClickInFrame(
 
         const candidates = Array.from(
           document.querySelectorAll(
-            'button, a, input, select, textarea, [role="button"], [role="link"], [role="tab"], [role="option"], [role="checkbox"], [role="radio"], [role="switch"]'
+            'button, a, label, input, select, textarea, [role="button"], [role="link"], [role="tab"], [role="option"], [role="checkbox"], [role="radio"], [role="switch"]'
           )
         );
 
