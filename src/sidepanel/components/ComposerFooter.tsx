@@ -57,7 +57,10 @@ export function ComposerFooter({
 
   const isBusy = status === 'running' || status === 'rate_limited';
   const isAwaitingBudget = status === 'awaiting_budget';
-  const isInputDisabled = isBusy || isAwaitingBudget;
+  const isAwaitingRedWarning = status === 'awaiting_red_warning';
+  const isAwaitingStepLimit = status === 'awaiting_step_limit';
+  const isInputDisabled =
+    isBusy || isAwaitingBudget || isAwaitingRedWarning || isAwaitingStepLimit;
 
   const submit = () => {
     const trimmed = text.trim();
@@ -165,9 +168,13 @@ export function ComposerFooter({
           onKeyDown={handleKeyDown}
           disabled={isInputDisabled}
           placeholder={
-            isAwaitingBudget
-              ? 'Budget cap reached — choose Continue or Stop above...'
-              : 'Describe a task or tap Mic to speak...'
+            isAwaitingRedWarning
+              ? 'Red Warning active — confirm or cancel above...'
+              : isAwaitingStepLimit
+                ? 'Paused at step limit — choose Continue or Stop above...'
+                : isAwaitingBudget
+                  ? 'Budget cap reached — choose Continue or Stop above...'
+                  : 'Describe a task or tap Mic to speak...'
           }
           className="flex-1 resize-none text-[12.5px] leading-[1.4] bg-canvas text-ink-primary placeholder:text-ink-tertiary border border-border-hairline focus:border-border-strong focus:outline-none rounded-md px-2.5 py-2 disabled:opacity-60"
         />

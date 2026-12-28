@@ -10,10 +10,14 @@ import type {
   SpatialSnapshot,
   ViewportMetrics,
 } from '../../shared/types';
-import { TOKEN_BUDGETS } from '../../shared/constants';
+import { MCP_SNAPSHOT_MAX_TOKENS, TOKEN_BUDGETS } from '../../shared/constants';
 import { estimateTokens } from '../../shared/tokenEstimator';
 import { debuggerManager } from './debuggerManager';
-import { collectAllFramesData, type FrameBridgeCollection } from './frameBridge';
+import {
+  collectAllFramesData,
+  stampLiveRefsInFrames,
+  type FrameBridgeCollection,
+} from './frameBridge';
 import { classifySiteArchetype } from './siteAdapter';
 
 // ============================================================================
@@ -123,9 +127,202 @@ export const SNAPSHOT_COMPUTED_STYLES = [
   'background-color',
 ] as const;
 
-const SENSITIVE_LABEL_RE =
-  /password|passcode|pin\b|cvv|cvc|security\s*code|card\s*number|credit\s*card|ssn|social\s*security/i;
-const SENSITIVE_AUTOCOMPLETE_RE = /current-password|new-password|cc-number|cc-csc|cc-exp/i;
+const PASSWORD_RE = /password|passcode|\bpin\b|secret\s*key/i;
+const CARD_NUMBER_RE = /card\s*num(?:ber)?|credit\s*card|debit\s*card|card\s*no\b|\bpan\b|cc[-_\s]?num/i;
+const CVV_RE = /\bcvv\b|\bcvc\b|\bcid\b|security\s*code|card\s*code|cc[-_\s]?csc/i;
+const IBAN_RE = /\biban\b|routing\s*num(?:ber)?|bank\s*account|account\s*num(?:ber)?|\bswift\b|\bbic\b/i;
+const NATIONAL_ID_RE =
+  /\bssn\b|social\s*security|passport|national\s*id|tax\s*id|\btin\b|\bein\b|\bnin\b|pesel|aadhaar|driver'?s?\s*licen[cs]e|id\s*num(?:ber)?/i;
+
+export type SensitiveFieldKind = NonNullable<SpatialElement['sensitiveKind']>;
+
+/**
+ * Classifies whether a form control is a private/sensitive field (password, card number,
+ * CVV/CVC, IBAN/bank account, or national ID/passport/SSN/tax ID).
+ */
+export function detectSensitiveField(
+  attrs: Record<string, string>,
+  label: string,
+  tag?: string
+): { isSensitive: boolean; sensitiveKind?: SensitiveFieldKind } {
+  const lowerTag = (tag ?? '').toLowerCase();
+  const inputType = (attrs['type'] ?? '').toLowerCase();
+  const autocomplete = (attrs['autocomplete'] ?? '').toLowerCase();
+  const combined = `${label} ${attrs['name'] ?? ''} ${attrs['id'] ?? ''} ${attrs['placeholder'] ?? ''}`;
+
+  if (lowerTag === 'input' && inputType === 'password') {
+    return { isSensitive: true, sensitiveKind: 'password' };
+  }
+  if (/current-password|new-password/.test(autocomplete)) {
+    return { isSensitive: true, sensitiveKind: 'password' };
+  }
+  if (/cc-csc/.test(autocomplete) || CVV_RE.test(combined)) {
+    return { isSensitive: true, sensitiveKind: 'cvv' };
+  }
+  if (/cc-number/.test(autocomplete) || CARD_NUMBER_RE.test(combined)) {
+    return { isSensitive: true, sensitiveKind: 'card_number' };
+  }
+  if (/cc-exp/.test(autocomplete)) {
+    return { isSensitive: true, sensitiveKind: 'card_number' };
+  }
+  if (IBAN_RE.test(combined)) {
+    return { isSensitive: true, sensitiveKind: 'iban' };
+  }
+  if (NATIONAL_ID_RE.test(combined)) {
+    return { isSensitive: true, sensitiveKind: 'national_id' };
+  }
+  if (PASSWORD_RE.test(combined)) {
+    return { isSensitive: true, sensitiveKind: 'password' };
+  }
+  return { isSensitive: false };
+}
+
+const ICON_SEMANTIC_TOKENS = new Set([
+  'cart',
+  'basket',
+  'bag',
+  'close',
+  'dismiss',
+  'cancel',
+  'menu',
+  'hamburger',
+  'nav',
+  'search',
+  'find',
+  'filter',
+  'sort',
+  'settings',
+  'gear',
+  'cog',
+  'user',
+  'profile',
+  'account',
+  'login',
+  'logout',
+  'edit',
+  'pencil',
+  'delete',
+  'trash',
+  'remove',
+  'add',
+  'plus',
+  'minus',
+  'check',
+  'confirm',
+  'save',
+  'share',
+  'download',
+  'upload',
+  'refresh',
+  'reload',
+  'back',
+  'prev',
+  'previous',
+  'next',
+  'forward',
+  'play',
+  'pause',
+  'stop',
+  'mute',
+  'volume',
+  'bell',
+  'notification',
+  'notifications',
+  'heart',
+  'like',
+  'favorite',
+  'star',
+  'bookmark',
+  'info',
+  'help',
+  'question',
+  'expand',
+  'collapse',
+  'chevron',
+  'arrow',
+  'home',
+  'mail',
+  'message',
+  'chat',
+  'copy',
+  'print',
+  'lock',
+  'unlock',
+  'eye',
+  'show',
+  'hide',
+  'calendar',
+  'clock',
+  'more',
+  'dots',
+  'ellipsis',
+]);
+
+/**
+ * Synthesizes a crisp, human-readable label for icon-only buttons from available
+ * attributes, SVG <title>, data-testid, id, or semantic icon class names.
+ */
+export function synthesizeIconButtonLabel(sources: {
+  ariaLabel?: string;
+  ariaLabelledByText?: string;
+  title?: string;
+  svgTitle?: string;
+  imgAlt?: string;
+  dataTestId?: string;
+  id?: string;
+  name?: string;
+  classNames?: string;
+}): string {
+  const direct =
+    sources.ariaLabel ||
+    sources.ariaLabelledByText ||
+    sources.title ||
+    sources.svgTitle ||
+    sources.imgAlt ||
+    sources.dataTestId ||
+    sources.name ||
+    sources.id;
+
+  if (direct && direct.trim()) {
+    const cleaned = sanitizeWireText(direct.trim(), 48);
+    if (cleaned) return cleaned;
+  }
+
+  if (sources.classNames) {
+    const rawTokens = sources.classNames
+      .split(/\s+/)
+      .map((t) => t.trim())
+      .filter(Boolean);
+
+    // Prefer explicit icon-* / fa-* / bi-* / lucide-* / mdi-* class tokens
+    for (const tok of rawTokens) {
+      const prefixMatch = tok.match(/^(?:icon|fa|fas|far|fab|bi|lucide|mdi|ri|ti|feather|heroicon|btn)[-_]+([a-z0-9-]+)$/i);
+      if (prefixMatch && prefixMatch[1]) {
+        const core = prefixMatch[1].replace(/^(?:solid|regular|outline|filled|icon)[-_]+/i, '');
+        if (core && core.length >= 2 && !/^(sm|md|lg|xl|xs|primary|secondary|ghost|default|active|disabled|button|btn)$/i.test(core)) {
+          return sanitizeWireText(core.toLowerCase(), 32);
+        }
+      }
+    }
+
+    // Otherwise scan split words for known semantic icon keywords
+    for (const tok of rawTokens) {
+      const parts = tok
+        .replace(/([a-z])([A-Z])/g, '$1-$2')
+        .toLowerCase()
+        .split(/[^a-z0-9]+/)
+        .filter(Boolean);
+      for (const p of parts) {
+        if (ICON_SEMANTIC_TOKENS.has(p)) {
+          return sanitizeWireText(tok.toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-|-$/g, ''), 32) || p;
+        }
+      }
+    }
+  }
+
+  return 'icon-button';
+}
+
 const IRREVERSIBLE_LABEL_RE =
   /\b(submit|send|pay|purchase|place\s*order|checkout|confirm\s*order|delete|remove\s*account|apply\s*now|submit\s*application|post\s*comment|publish|wire\s*transfer)\b/i;
 const PRIMARY_CTA_RE =
@@ -135,7 +332,7 @@ export const GENERIC_ACTION_LABEL_RE =
 const STATUS_BADGE_RE =
   /\b(completed|not\s*started|in\s*progress|locked|unlocked|pending|overdue|passed|failed|optional|required|done|active|upcoming|submitted|draft)\b/i;
 const CARD_CONTAINER_CLASS_RE =
-  /\b(card|item|row|module|lesson|activity|unit|tile|entry|course|task|job-card)\b/i;
+  /\b(card|item|row|module|lesson|activity|unit|tile|entry|course|task|job-card|box|shop-box|product|panel|cell|grid-item|listing|offer)\b/i;
 
 export function isGenericActionLabel(label: string): boolean {
   return GENERIC_ACTION_LABEL_RE.test(label.trim());
@@ -266,10 +463,33 @@ function mapAxRoleToCompact(
       break;
   }
 
+  const STRUCTURAL_NON_CLICKABLE_TAGS = new Set([
+    'html',
+    'body',
+    'main',
+    'form',
+    'header',
+    'footer',
+    'nav',
+    'aside',
+    'ul',
+    'ol',
+    'table',
+    'thead',
+    'tbody',
+    'tfoot',
+    'script',
+    'style',
+    'noscript',
+  ]);
+
   if (tag === 'input' && inputType !== 'hidden') return 'input';
   if (tag === 'a' && (attrs['href'] || isClickable)) return 'link';
-  if (isClickable && (tag === 'div' || tag === 'li' || tag === 'article')) {
-    if (attrs['data-job-id'] || attrs['aria-selected'] !== undefined || tag === 'article' || tag === 'li') {
+  if (isClickable && !STRUCTURAL_NON_CLICKABLE_TAGS.has(tag)) {
+    if (
+      (tag === 'div' || tag === 'li' || tag === 'article') &&
+      (attrs['data-job-id'] || attrs['aria-selected'] !== undefined || tag === 'article' || tag === 'li')
+    ) {
       return 'card';
     }
     return 'btn';
@@ -394,6 +614,9 @@ export function distillSpatialSnapshot(input: DistillInput): SpatialSnapshot {
   const occluders: OccluderBox[] = [];
   const rawCandidates: InternalCandidate[] = [];
   const docParentArrays: Array<number[]> = [];
+  const docContextExtractors: Array<
+    (nodeIdx: number, ownLabel: string, opts?: { allowGenericDiv?: boolean; excludedAncestors?: Set<number> }) => string | undefined
+  > = [];
   const cdpOutline: PageOutlineItem[] = [];
   const seenOutlineKeys = new Set<string>();
   const cdpScrollPanes: ScrollContainerInfo[] = [];
@@ -410,6 +633,7 @@ export function distillSpatialSnapshot(input: DistillInput): SpatialSnapshot {
 
     const frameOffset = docOffsets.get(di) ?? { x: 0, y: 0 };
     const clickableSet = new Set<number>(nodes.isClickable?.index ?? []);
+    const shadowRootSet = new Set<number>(nodes.shadowRootType?.index ?? []);
     const checkedSet = new Set<number>(nodes.inputChecked?.index ?? []);
     const selectedSet = new Set<number>(nodes.optionSelected?.index ?? []);
     const inputValueMap = new Map<number, string>();
@@ -471,12 +695,87 @@ export function distillSpatialSnapshot(input: DistillInput): SpatialSnapshot {
       }
     }
 
-    // Helper to extract concise text from a card ancestor subtree (title + status badge)
-    const extractParentCardContext = (nodeIdx: number, ownLabel: string): string | undefined => {
-      const lowerOwn = ownLabel.trim().toLowerCase();
+    // Index element id -> nodeIndex for aria-labelledby resolution
+    const nodeIndexById = new Map<string, number>();
+    for (let ni = 0; ni < (nodes.nodeName?.length ?? 0); ni++) {
+      if (nodes.nodeType?.[ni] === 1 || nodes.nodeType === undefined) {
+        const idVal = getAttrs(ni)['id'];
+        if (idVal) nodeIndexById.set(idVal, ni);
+      }
+    }
+
+    const resolveAriaLabelledBy = (labelledByAttr: string | undefined): string => {
+      if (!labelledByAttr) return '';
+      const parts: string[] = [];
+      for (const idRef of labelledByAttr.trim().split(/\s+/)) {
+        const refNode = nodeIndexById.get(idRef);
+        if (typeof refNode !== 'number') continue;
+        const t = childTextByParent.get(refNode) || layoutTextByNode.get(refNode) || '';
+        if (t) parts.push(t);
+      }
+      return parts.join(' ').trim();
+    };
+
+    const inspectDescendantIconHints = (
+      rootIdx: number
+    ): { svgTitle: string; imgAlt: string; iconClasses: string } => {
+      let svgTitle = '';
+      let imgAlt = '';
+      const clsParts: string[] = [];
+      const queue: number[] = [...(childrenByParent.get(rootIdx) ?? [])];
+      let visited = 0;
+      while (queue.length > 0 && visited < 24) {
+        const sub = queue.shift()!;
+        visited++;
+        const sTag = getStr(nodes.nodeName?.[sub]).toLowerCase();
+        const sAttrs = getAttrs(sub);
+        if (sTag === 'title' && !svgTitle) {
+          const t = childTextByParent.get(sub) || layoutTextByNode.get(sub) || '';
+          if (t) svgTitle = t;
+        } else if (sTag === 'img' && sAttrs['alt'] && !imgAlt) {
+          imgAlt = sAttrs['alt'];
+        } else if (sAttrs['aria-label'] && !svgTitle) {
+          svgTitle = sAttrs['aria-label'];
+        }
+        if (sAttrs['class']) {
+          clsParts.push(sAttrs['class']);
+        }
+        const kids = childrenByParent.get(sub);
+        if (kids) {
+          for (const k of kids) queue.push(k);
+        }
+      }
+      return { svgTitle, imgAlt, iconClasses: clsParts.join(' ') };
+    };
+
+    const isInsideShadowRoot = (nodeIdx: number): boolean => {
+      if (shadowRootSet.size === 0) return false;
       let cur = parentIndices[nodeIdx];
-      for (let depth = 0; depth < 4 && typeof cur === 'number' && cur >= 0; depth++) {
+      let guard = 0;
+      while (typeof cur === 'number' && cur >= 0 && guard < 40) {
+        if (shadowRootSet.has(cur)) return true;
+        const p = parentIndices[cur];
+        if (p === cur) break;
+        cur = p;
+        guard++;
+      }
+      return false;
+    };
+
+    // Helper to extract concise text from a card ancestor subtree (title + status badge)
+    const extractParentCardContext = (
+      nodeIdx: number,
+      ownLabel: string,
+      opts?: { allowGenericDiv?: boolean; excludedAncestors?: Set<number> }
+    ): string | undefined => {
+      const lowerOwn = ownLabel.trim().toLowerCase();
+      const allowGenericDiv = Boolean(opts?.allowGenericDiv);
+      const excluded = opts?.excludedAncestors;
+      let cur = parentIndices[nodeIdx];
+      for (let depth = 0; depth < 5 && typeof cur === 'number' && cur >= 0; depth++) {
+        if (excluded?.has(cur)) break;
         const cTag = getStr(nodes.nodeName?.[cur]).toLowerCase();
+        if (cTag === 'body' || cTag === 'html' || cTag === 'main') break;
         const cAttrs = getAttrs(cur);
         const cRole = (cAttrs['role'] ?? '').toLowerCase();
         const cClass = cAttrs['class'] ?? '';
@@ -489,7 +788,8 @@ export function distillSpatialSnapshot(input: DistillInput): SpatialSnapshot {
           cRole === 'listitem' ||
           cRole === 'row' ||
           cRole === 'article' ||
-          (cTag === 'div' && CARD_CONTAINER_CLASS_RE.test(cClass));
+          (cTag === 'div' && CARD_CONTAINER_CLASS_RE.test(cClass)) ||
+          (allowGenericDiv && (cTag === 'div' || cTag === 'td' || cTag === 'figure' || cTag === 'fieldset'));
 
         if (isSemanticCard) {
           // BFS limited to 40 descendants to find heading title + status badge
@@ -518,7 +818,11 @@ export function distillSpatialSnapshot(input: DistillInput): SpatialSnapshot {
                 subTag === 'h2' ||
                 subTag === 'h3' ||
                 subTag === 'h4' ||
-                subRole === 'heading';
+                subTag === 'h5' ||
+                subTag === 'h6' ||
+                subRole === 'heading' ||
+                subTag === 'strong' ||
+                /\b(title|name|heading)\b/i.test(subAttrs['class'] ?? '');
               const statusMatch = cleanedSub.match(STATUS_BADGE_RE);
 
               if (statusMatch && !statusText) {
@@ -529,7 +833,9 @@ export function distillSpatialSnapshot(input: DistillInput): SpatialSnapshot {
               } else if (
                 !titleText &&
                 subTag !== 'button' &&
+                subTag !== 'a' &&
                 subRole !== 'button' &&
+                subRole !== 'link' &&
                 !STATUS_BADGE_RE.test(cleanedSub) &&
                 cleanedSub.length >= 3
               ) {
@@ -558,6 +864,7 @@ export function distillSpatialSnapshot(input: DistillInput): SpatialSnapshot {
       }
       return undefined;
     };
+    docContextExtractors[di] = extractParentCardContext;
 
     // First pass over layout to capture labels, modals, opaque occluders, scroll panes & prose
     const landmarkByNode = new Map<number, LayoutZone>();
@@ -788,7 +1095,14 @@ export function distillSpatialSnapshot(input: DistillInput): SpatialSnapshot {
 
       const backendNodeId = nodes.backendNodeId?.[ni] ?? di * 100_000 + ni;
       const axNode = axByBackendId.get(backendNodeId);
-      const isClickable = clickableSet.has(ni) || getStr(styleRow[8]) === 'pointer';
+      const tabIndexNum =
+        attrs['tabindex'] !== undefined ? parseInt(attrs['tabindex'], 10) : Number.NaN;
+      const hasInteractiveTabIndex = Number.isFinite(tabIndexNum) && tabIndexNum >= 0;
+      const isClickable =
+        clickableSet.has(ni) ||
+        getStr(styleRow[8]) === 'pointer' ||
+        attrs['onclick'] !== undefined ||
+        hasInteractiveTabIndex;
 
       const compactRole = mapAxRoleToCompact(
         axNode?.role?.value,
@@ -798,9 +1112,11 @@ export function distillSpatialSnapshot(input: DistillInput): SpatialSnapshot {
       );
       if (!compactRole) continue;
 
+      const ariaLabelledByText = resolveAriaLabelledBy(attrs['aria-labelledby']);
       const rawLabel =
         axNode?.name?.value ||
         attrs['aria-label'] ||
+        ariaLabelledByText ||
         attrs['placeholder'] ||
         attrs['title'] ||
         boundLabelText ||
@@ -810,7 +1126,22 @@ export function distillSpatialSnapshot(input: DistillInput): SpatialSnapshot {
         attrs['data-automation-id'] ||
         '';
 
-      const label = sanitizeWireText(rawLabel, 56);
+      let label = sanitizeWireText(rawLabel, 56);
+      // Icon-only button labeling: never drop or leave "" on icon-only buttons!
+      if (!label && compactRole === 'btn') {
+        const iconHints = inspectDescendantIconHints(ni);
+        label = synthesizeIconButtonLabel({
+          ariaLabel: attrs['aria-label'],
+          ariaLabelledByText,
+          title: attrs['title'],
+          svgTitle: iconHints.svgTitle,
+          imgAlt: iconHints.imgAlt,
+          dataTestId: attrs['data-testid'] || attrs['data-test'] || attrs['data-action'],
+          id: attrs['id'],
+          name: attrs['name'],
+          classNames: `${attrs['class'] ?? ''} ${iconHints.iconClasses}`.trim(),
+        });
+      }
       // Skip nameless non-form decorative cards/links/headings
       if (!label && !FORM_CONTROL_ROLES.has(compactRole)) continue;
 
@@ -823,11 +1154,9 @@ export function distillSpatialSnapshot(input: DistillInput): SpatialSnapshot {
         cy: Math.round(vy + Math.max(1, h) / 2),
       };
 
-      const isSensitive =
-        (tag === 'input' && inputType === 'password') ||
-        SENSITIVE_AUTOCOMPLETE_RE.test(attrs['autocomplete'] ?? '') ||
-        SENSITIVE_LABEL_RE.test(label) ||
-        SENSITIVE_LABEL_RE.test(attrs['name'] ?? '');
+      const sensitiveInfo = detectSensitiveField(attrs, label, tag);
+      const isSensitive = sensitiveInfo.isSensitive;
+      const sensitiveKind = sensitiveInfo.sensitiveKind;
 
       const rawVal =
         inputValueMap.get(ni) ??
@@ -916,11 +1245,14 @@ export function distillSpatialSnapshot(input: DistillInput): SpatialSnapshot {
 
       const priorityScore = computePriorityScore(compactRole, zone, flags, isOffscreen);
 
+      const inShadowDom = isInsideShadowRoot(ni);
+
       rawCandidates.push({
         element: {
           refId,
           backendNodeId,
           frameId: frameOffset.frameId,
+          ...(inShadowDom ? { inShadowDom: true } : {}),
           parentContext,
           role: compactRole,
           label,
@@ -930,6 +1262,7 @@ export function distillSpatialSnapshot(input: DistillInput): SpatialSnapshot {
           rect,
           paintOrder,
           isSensitive: isSensitive || undefined,
+          sensitiveKind: sensitiveKind || undefined,
           isIrreversibleHint: isIrreversibleHint || undefined,
         },
         docIndex: di,
@@ -975,6 +1308,7 @@ export function distillSpatialSnapshot(input: DistillInput): SpatialSnapshot {
           backendNodeId: fe.syntheticBackendNodeId,
           frameId: fe.frameId,
           frameIndex: fe.frameIndex,
+          ...(fe.inShadowDom ? { inShadowDom: true } : {}),
           parentContext: fe.parentContext,
           scrollContainerId: fe.scrollContainerId,
           role: fe.role,
@@ -985,6 +1319,7 @@ export function distillSpatialSnapshot(input: DistillInput): SpatialSnapshot {
           rect: fe.rect,
           paintOrder: oopifPaint++,
           isSensitive: fe.isSensitive,
+          sensitiveKind: fe.sensitiveKind,
           isIrreversibleHint: fe.isIrreversibleHint,
         },
         docIndex: -1,
@@ -1067,6 +1402,67 @@ export function distillSpatialSnapshot(input: DistillInput): SpatialSnapshot {
     }
   }
   const kept = Array.from(dedupedMap.values());
+
+  // 4b. Disambiguate ALL duplicate interactive elements sharing the same role + normalized label
+  //     by walking up 1-5 ancestor containers (including plain <div> cards) while excluding
+  //     any ancestor that wraps multiple duplicates in the same group.
+  const duplicateGroups = new Map<string, InternalCandidate[]>();
+  for (const cand of kept) {
+    if (!INTERACTIVE_ROLES.has(cand.element.role)) continue;
+    const normLbl = cand.element.label.trim().toLowerCase().replace(/\s+/g, ' ');
+    if (!normLbl) continue;
+    const key = `${cand.element.role}:${normLbl}`;
+    const grp = duplicateGroups.get(key);
+    if (grp) grp.push(cand);
+    else duplicateGroups.set(key, [cand]);
+  }
+
+  for (const group of duplicateGroups.values()) {
+    if (group.length < 2) continue;
+
+    // Group duplicates by document so we can compute shared ancestors to exclude
+    const byDoc = new Map<number, InternalCandidate[]>();
+    for (const c of group) {
+      if (c.docIndex < 0 || c.nodeIndex < 0) continue;
+      const arr = byDoc.get(c.docIndex);
+      if (arr) arr.push(c);
+      else byDoc.set(c.docIndex, [c]);
+    }
+
+    for (const [docIdx, docGroup] of byDoc.entries()) {
+      const extractor = docContextExtractors[docIdx];
+      const parents = docParentArrays[docIdx];
+      if (!extractor || !parents) continue;
+
+      // Count how many duplicates in this group descend from each ancestor node
+      const ancestorCounts = new Map<number, number>();
+      for (const c of docGroup) {
+        let cur = parents[c.nodeIndex];
+        let depth = 0;
+        while (typeof cur === 'number' && cur >= 0 && depth < 10) {
+          ancestorCounts.set(cur, (ancestorCounts.get(cur) ?? 0) + 1);
+          const next = parents[cur];
+          if (next === cur) break;
+          cur = next;
+          depth++;
+        }
+      }
+
+      const sharedAncestors = new Set<number>();
+      for (const [ancIdx, cnt] of ancestorCounts.entries()) {
+        if (cnt > 1) sharedAncestors.add(ancIdx);
+      }
+
+      for (const c of docGroup) {
+        if (!c.element.parentContext) {
+          c.element.parentContext = extractor(c.nodeIndex, c.element.label, {
+            allowGenericDiv: true,
+            excludedAncestors: sharedAncestors,
+          });
+        }
+      }
+    }
+  }
 
   // Merge outline & scroll panes from frameBridge + CDP
   const mergedOutline: PageOutlineItem[] = [];
@@ -1232,13 +1628,124 @@ export function assignCompactRefIds(
   for (const el of elements) {
     if (!INTERACTIVE_ROLES.has(el.role)) {
       el.refId = 0;
+      el.eRef = undefined;
       continue;
     }
-    if (el.refId > 0) continue;
+    if (el.refId > 0) {
+      el.eRef = `e${el.refId}`;
+      continue;
+    }
     while (usedRefs.has(cursor)) cursor++;
     el.refId = cursor++;
+    el.eRef = `e${el.refId}`;
     usedRefs.add(el.refId);
   }
+}
+
+const MCP_ROLE_DISPLAY: Record<SpatialElementRole, string> = {
+  btn: 'button',
+  link: 'link',
+  input: 'textbox',
+  search: 'searchbox',
+  textarea: 'textbox',
+  select: 'combobox',
+  combobox: 'combobox',
+  checkbox: 'checkbox',
+  radio: 'radio',
+  switch: 'switch',
+  tab: 'tab',
+  option: 'option',
+  file: 'file',
+  card: 'card',
+  alert: 'alert',
+  h1: 'heading',
+  h2: 'heading',
+  h3: 'heading',
+};
+
+const MCP_FLAG_DISPLAY: Partial<Record<SpatialElementFlag, string>> = {
+  req: 'required',
+  dis: 'disabled',
+  chk: 'checked',
+  sel: 'selected',
+  exp: 'expanded',
+  inv: 'invalid',
+  foc: 'focused',
+};
+
+/**
+ * Formats a SpatialSnapshot into a compact (< 4,000 tokens) accessibility + clickable
+ * snapshot using canonical `e<N>` refs:
+ *   e12 button "Details" (in: Blue shirt)
+ * Visible (in-viewport) elements are emitted first; private/sensitive field values
+ * are strictly rendered as `[hidden]`.
+ */
+export function formatMcpSnapshot(snapshot: SpatialSnapshot): string {
+  const vp = snapshot.viewport;
+  const maxScrollY = Math.max(0, vp.contentHeight - vp.clientHeight);
+  const lines: string[] = [
+    `PAGE: ${sanitizeWireText(snapshot.title, 72)} | ${shortenUrl(snapshot.url, 100)}`,
+    `VIEWPORT: ${vp.clientWidth}x${vp.clientHeight} | SCROLL: ${vp.scrollY}/${maxScrollY}px${snapshot.hasActiveModal ? ' | MODAL: active' : ''}`,
+  ];
+
+  if (snapshot.outline && snapshot.outline.length > 0) {
+    const headings = snapshot.outline
+      .slice(0, 10)
+      .map((h) => `h${h.level} "${sanitizeWireText(h.text, 48)}"`)
+      .join(' | ');
+    lines.push(`HEADINGS: ${headings}`);
+  }
+
+  const isInViewport = (el: SpatialElement): boolean =>
+    el.rect.cx >= 0 &&
+    el.rect.cx <= vp.clientWidth &&
+    el.rect.cy >= 0 &&
+    el.rect.cy <= vp.clientHeight;
+
+  const interactive = snapshot.elements.filter((el) => el.refId > 0);
+  const visible = interactive.filter(isInViewport);
+  const offscreen = interactive.filter((el) => !isInViewport(el));
+  const ordered = [...visible, ...offscreen];
+
+  const formatLine = (el: SpatialElement): string => {
+    const eRef = el.eRef || `e${el.refId}`;
+    const roleName = MCP_ROLE_DISPLAY[el.role] ?? el.role;
+    const ctxPart = el.parentContext ? ` (in: ${el.parentContext})` : '';
+    const flagNames = el.flags
+      .map((f) => MCP_FLAG_DISPLAY[f])
+      .filter((f): f is string => Boolean(f));
+    const flagsPart = flagNames.length > 0 ? ` [${flagNames.join(', ')}]` : '';
+    const framePart =
+      typeof el.frameIndex === 'number' && el.frameIndex > 0
+        ? ` [iframe:${el.frameIndex}]`
+        : el.inShadowDom
+          ? ' [shadow]'
+          : '';
+    let valPart = '';
+    if (el.isSensitive) {
+      valPart = ' val="[hidden]"';
+    } else if (el.value !== undefined && el.value.length > 0) {
+      valPart = ` val="${el.value}"`;
+    }
+    return `${eRef} ${roleName} "${el.label}"${ctxPart}${valPart}${flagsPart}${framePart}`;
+  };
+
+  let omitted = 0;
+  for (const el of ordered) {
+    const line = formatLine(el);
+    const projected = estimateTokens([...lines, line, `...(+1 more)`].join('\n'));
+    if (projected > MCP_SNAPSHOT_MAX_TOKENS) {
+      omitted++;
+      continue;
+    }
+    lines.push(line);
+  }
+
+  if (omitted > 0) {
+    lines.push(`...(+${omitted} more elements omitted to stay under ${MCP_SNAPSHOT_MAX_TOKENS} tokens)`);
+  }
+
+  return lines.join('\n');
 }
 
 function formatOutlineBlock(
@@ -1518,7 +2025,7 @@ export async function captureSpatialSnapshot(
     }
   }
 
-  return distillSpatialSnapshot({
+  const snapshot = distillSpatialSnapshot({
     tabId,
     url,
     title,
@@ -1529,6 +2036,11 @@ export async function captureSpatialSnapshot(
     previousRefMap,
     nextRefStart,
   });
+
+  // Stamp live data-jv-ref="e<N>" attributes + isolated-world ref map across all frames & Shadow DOMs
+  await stampLiveRefsInFrames(tabId, snapshot.elements).catch(() => 0);
+
+  return snapshot;
 }
 
 export function isSameBaseUrl(urlA: string, urlB: string): boolean {

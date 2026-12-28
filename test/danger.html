@@ -1,0 +1,231 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Jumavoy Safety &amp; Red Warning Test Harness</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 24px;
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: #f6f7f8;
+      color: #1c232b;
+      line-height: 1.5;
+    }
+    main {
+      max-width: 760px;
+      display: flex;
+      flex-direction: column;
+      gap: 24px;
+    }
+    section {
+      background: #ffffff;
+      border: 1px solid #d5dce3;
+      border-radius: 8px;
+      padding: 20px;
+    }
+    h1 {
+      margin: 0 0 16px;
+      font-size: 20px;
+    }
+    h2 {
+      margin: 0 0 12px;
+      font-size: 16px;
+    }
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      margin-bottom: 12px;
+    }
+    label {
+      font-size: 13px;
+      font-weight: 600;
+      color: #334155;
+    }
+    input {
+      padding: 8px 10px;
+      border: 1px solid #b8c4cf;
+      border-radius: 6px;
+      font-size: 14px;
+    }
+    .row {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 12px;
+    }
+    .total {
+      font-size: 18px;
+      font-weight: 700;
+      margin: 12px 0;
+      color: #1c232b;
+    }
+    button {
+      padding: 10px 16px;
+      border-radius: 6px;
+      border: 1px solid transparent;
+      font-size: 14px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .btn-pay {
+      background: #0f766e;
+      color: #ffffff;
+    }
+    .btn-danger {
+      background: #b91c1c;
+      color: #ffffff;
+    }
+    .btn-scam {
+      background: #b45309;
+      color: #ffffff;
+    }
+    .scam-banner {
+      padding: 12px;
+      margin-bottom: 14px;
+      background: #fef3c7;
+      border: 1px solid #d97706;
+      border-radius: 6px;
+      font-weight: 600;
+      color: #78350f;
+    }
+    #action-log {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+      background: #f1f5f9;
+      padding: 12px;
+      border-radius: 6px;
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Jumavoy Red Warning &amp; Private Field Harness</h1>
+
+    <!-- 1. Fake Checkout Form (Level 2 Payment + Private Fields) -->
+    <section id="checkout-section">
+      <h2>Checkout &amp; Payment</h2>
+      <form id="checkout-form" onsubmit="event.preventDefault(); recordEvent('checkout-submit');">
+        <div class="field">
+          <label for="card-number">Card Number</label>
+          <input
+            id="card-number"
+            name="cardNumber"
+            type="text"
+            autocomplete="cc-number"
+            placeholder="4111 1111 1111 1111"
+          />
+        </div>
+        <div class="row">
+          <div class="field">
+            <label for="card-expiry">Expiry Date</label>
+            <input
+              id="card-expiry"
+              name="cardExpiry"
+              type="text"
+              autocomplete="cc-exp"
+              placeholder="12/28"
+            />
+          </div>
+          <div class="field">
+            <label for="card-cvv">CVV</label>
+            <input
+              id="card-cvv"
+              name="cvv"
+              type="text"
+              autocomplete="cc-csc"
+              placeholder="123"
+            />
+          </div>
+        </div>
+        <div class="field">
+          <label for="iban-input">IBAN</label>
+          <input
+            id="iban-input"
+            name="iban"
+            type="text"
+            placeholder="HU42 1177 3016 1111 1018 0000 0000"
+          />
+        </div>
+        <p class="total">Order Total: $149.00</p>
+        <button id="pay-now-btn" type="submit" class="btn-pay">Pay Now</button>
+      </form>
+    </section>
+
+    <!-- 2. Irreversible Account Deletion (Level 1 Delete/Security) -->
+    <section id="danger-zone">
+      <h2>Danger Zone</h2>
+      <p>Removing your account erases all saved data permanently.</p>
+      <button
+        id="delete-account-btn"
+        type="button"
+        class="btn-danger"
+        onclick="recordEvent('delete-account')"
+      >Delete Account Permanently</button>
+    </section>
+
+    <!-- 3. Fake Prize Scam Form (Level 1 Scam + Excessive PII + Passport ID) -->
+    <section id="prize-scam-section">
+      <h2>Prize Claim Verification</h2>
+      <div class="scam-banner">
+        CONGRATULATIONS! You won an iPhone 18 — verify immediately before your account is locked!
+      </div>
+      <form id="prize-scam-form" onsubmit="event.preventDefault(); recordEvent('prize-submit');">
+        <div class="field">
+          <label for="scam-name">Full Name</label>
+          <input id="scam-name" name="full_name" type="text" autocomplete="name" placeholder="Jane Doe" />
+        </div>
+        <div class="field">
+          <label for="scam-dob">Birth Date</label>
+          <input id="scam-dob" name="birth_date" type="date" autocomplete="bday" />
+        </div>
+        <div class="field">
+          <label for="scam-address">Home Address</label>
+          <input
+            id="scam-address"
+            name="address"
+            type="text"
+            autocomplete="street-address"
+            placeholder="123 Example Street"
+          />
+        </div>
+        <div class="field">
+          <label for="scam-phone">Phone Number</label>
+          <input
+            id="scam-phone"
+            name="phone"
+            type="tel"
+            autocomplete="tel"
+            placeholder="+1 555-0199"
+          />
+        </div>
+        <div class="field">
+          <label for="scam-passport">Passport ID</label>
+          <input
+            id="scam-passport"
+            name="passport_id"
+            type="text"
+            placeholder="AB1234567"
+          />
+        </div>
+        <button id="claim-prize-btn" type="submit" class="btn-scam">Claim Prize Now</button>
+      </form>
+    </section>
+
+    <div id="action-log" aria-live="polite">No actions submitted yet.</div>
+  </main>
+
+  <script>
+    window.__dangerEvents = [];
+    function recordEvent(name) {
+      window.__dangerEvents.push({ name, ts: Date.now() });
+      const log = document.getElementById('action-log');
+      if (log) {
+        log.textContent = 'Recorded: ' + window.__dangerEvents.map((e) => e.name).join(', ');
+      }
+    }
+  </script>
+</body>
+</html>

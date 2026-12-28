@@ -4,6 +4,8 @@ import { OnboardingView } from './components/OnboardingView';
 import { TopBar } from './components/TopBar';
 import { TimelineView } from './components/TimelineView';
 import { ReviewApprovalCard } from './components/ReviewApprovalCard';
+import { RedWarningCard } from './components/RedWarningCard';
+import { StepLimitCard } from './components/StepLimitCard';
 import { HandoffBanner } from './components/HandoffBanner';
 import { RoutineProgressCard } from './components/RoutineProgressCard';
 import { BudgetPauseCard } from './components/BudgetPauseCard';
@@ -15,6 +17,9 @@ export function App() {
   const {
     hydrated,
     apiConfig,
+    bridgeConfig,
+    saveBridgeConfig,
+    connectBridge,
     profile,
     updateProfile,
     userPrefs,
@@ -27,6 +32,9 @@ export function App() {
     updateMode,
     startTask,
     stopTask,
+    submitRedWarningDecision,
+    continueStepLimit,
+    stopStepLimit,
     continueBudget,
     stopBudget,
     resetTokenCounter,
@@ -49,13 +57,22 @@ export function App() {
     );
   }
 
-  if (!apiConfig.isVerified || !apiConfig.apiKey) {
+  const isBridgeConfigured =
+    bridgeConfig.backend === 'antigravity-bridge' &&
+    (bridgeConfig.token.trim().length > 0 || session.bridgeStatus === 'connected');
+  const isDirectApiConfigured = apiConfig.isVerified && Boolean(apiConfig.apiKey);
+
+  if (!isBridgeConfigured && !isDirectApiConfigured) {
     return (
       <OnboardingView
         initialConfig={apiConfig}
+        initialBridgeConfig={bridgeConfig}
+        bridgeStatus={session.bridgeStatus ?? 'disconnected'}
         verifying={verifyingKey}
         verificationResult={verificationResult}
         onVerify={verifyApiKey}
+        onSaveBridgeConfig={(patch) => void saveBridgeConfig(patch)}
+        onConnectBridge={(patch) => void connectBridge(patch)}
       />
     );
   }
@@ -75,6 +92,10 @@ export function App() {
           setSettingsOpen(true);
         }}
         hasProfileData={hasProfileData}
+        backend={bridgeConfig.backend}
+        bridgeStatus={session.bridgeStatus ?? 'disconnected'}
+        stepCount={session.stepCount ?? 0}
+        stepLimit={session.stepLimit ?? 25}
       />
 
       <TimelineView
@@ -86,6 +107,21 @@ export function App() {
           <RoutineProgressCard
             progress={session.routineProgress}
             onStop={stopTask}
+          />
+        )}
+
+        {session.status === 'awaiting_red_warning' && session.pendingRedWarning && (
+          <RedWarningCard
+            warning={session.pendingRedWarning}
+            onDecision={submitRedWarningDecision}
+          />
+        )}
+
+        {session.status === 'awaiting_step_limit' && session.pendingStepLimitPause && (
+          <StepLimitCard
+            pause={session.pendingStepLimitPause}
+            onContinue={continueStepLimit}
+            onStop={stopStepLimit}
           />
         )}
 
@@ -145,12 +181,16 @@ export function App() {
       {settingsOpen && (
         <SettingsDrawer
           apiConfig={apiConfig}
+          bridgeConfig={bridgeConfig}
+          bridgeStatus={session.bridgeStatus ?? 'disconnected'}
           userPrefs={userPrefs}
           sessionTotalTokens={session.metrics.sessionTotalTokens}
           debuggerAttached={session.debuggerAttached}
           verifying={verifyingKey}
           verificationResult={verificationResult}
           onVerify={verifyApiKey}
+          onSaveBridgeConfig={(patch) => void saveBridgeConfig(patch)}
+          onConnectBridge={(patch) => void connectBridge(patch)}
           onUpdateUserPrefs={(patch) => void updateUserPrefs(patch)}
           onResetTokenCounter={resetTokenCounter}
           onDetachDebugger={() => send({ type: 'DETACH_DEBUGGER' })}

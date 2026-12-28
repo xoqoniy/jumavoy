@@ -1,5 +1,6 @@
 import type {
   ApiKeyConfig,
+  BridgeConfig,
   ExecutionMode,
   GeminiModelId,
   ProfileVault,
@@ -13,12 +14,27 @@ export const PORT_NAME = 'jumavoy-sidepanel';
 
 export const STORAGE_KEYS = {
   API_CONFIG: 'jumavoy_api_config',
+  BRIDGE_CONFIG: 'jumavoy_bridge_config',
   PROFILE_VAULT: 'jumavoy_profile_vault',
   EXECUTION_MODE: 'jumavoy_execution_mode',
   SESSION_STATE: 'jumavoy_session_state',
   USER_PREFS: 'jumavoy_user_prefs',
   TOKEN_USAGE: 'jumavoy_token_usage',
 } as const;
+
+export const DEFAULT_BRIDGE_PORT = 17892;
+export const DEFAULT_STEP_LIMIT = 25;
+export const RED_WARNING_TIMEOUT_MS = 60_000;
+export const MCP_SNAPSHOT_MAX_TOKENS = 4_000;
+
+export const DEFAULT_BRIDGE_CONFIG: BridgeConfig = {
+  backend: 'antigravity-bridge',
+  port: DEFAULT_BRIDGE_PORT,
+  token: '',
+  agyModel: 'gemini-helium-low',
+  agyEffort: 'low',
+  blockedDomains: [],
+};
 
 export const DEFAULT_USER_PREFS: UserPreferences = {
   tokenBudgetCap: 50_000,
@@ -236,8 +252,14 @@ export function createInitialSessionState(mode: ExecutionMode = 'review'): Sessi
     activeTabTitle: null,
     tabGroupId: null,
     debuggerAttached: false,
+    bridgeStatus: 'disconnected',
+    agyConversationId: null,
+    stepCount: 0,
+    stepLimit: DEFAULT_STEP_LIMIT,
     messages: [],
     pendingReview: null,
+    pendingRedWarning: null,
+    pendingStepLimitPause: null,
     pendingHandoff: null,
     pendingBudgetPause: null,
     routineProgress: null,

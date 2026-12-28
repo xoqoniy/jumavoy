@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
   ApiKeyConfig,
+  BridgeConfig,
   ExecutionMode,
   KeyVerificationResult,
   PortMessageToSidePanel,
   ProfileVault,
+  RedWarningDecision,
   SessionState,
   UserPreferences,
   VoiceSummaryResult,
@@ -12,15 +14,18 @@ import type {
 } from '../../shared/types';
 import {
   DEFAULT_API_CONFIG,
+  DEFAULT_BRIDGE_CONFIG,
   DEFAULT_PROFILE_VAULT,
   DEFAULT_USER_PREFS,
   createInitialSessionState,
 } from '../../shared/constants';
 import {
   loadApiKeyConfig,
+  loadBridgeConfig,
   loadExecutionMode,
   loadProfileVault,
   loadUserPreferences,
+  saveBridgeConfig as persistBridgeConfig,
   saveProfileVault,
   saveUserPreferences,
 } from '../../shared/storage';
@@ -29,6 +34,7 @@ import { useBackgroundPort } from './useBackgroundPort';
 export function useExtensionState() {
   const [hydrated, setHydrated] = useState(false);
   const [apiConfig, setApiConfig] = useState<ApiKeyConfig>(DEFAULT_API_CONFIG);
+  const [bridgeConfig, setBridgeConfig] = useState<BridgeConfig>(DEFAULT_BRIDGE_CONFIG);
   const [profile, setProfile] = useState<ProfileVault>(DEFAULT_PROFILE_VAULT);
   const [userPrefs, setUserPrefs] = useState<UserPreferences>(DEFAULT_USER_PREFS);
   const [session, setSession] = useState<SessionState>(() => createInitialSessionState('review'));
@@ -40,6 +46,8 @@ export function useExtensionState() {
 
   const userPrefsRef = useRef<UserPreferences>(userPrefs);
   userPrefsRef.current = userPrefs;
+  const bridgeConfigRef = useRef<BridgeConfig>(bridgeConfig);
+  bridgeConfigRef.current = bridgeConfig;
   const sessionModeRef = useRef<ExecutionMode>(session.mode);
   sessionModeRef.current = session.mode;
   const sendRef = useRef<(msg: Parameters<ReturnType<typeof useBackgroundPort>['send']>[0]) => void>(
@@ -78,6 +86,9 @@ export function useExtensionState() {
           void loadApiKeyConfig().then((cfg) => setApiConfig(cfg));
         }
         break;
+      case 'BRIDGE_CONFIG_SYNC':
+        setBridgeConfig(msg.payload);
+        break;
       case 'USER_PREFS_SYNC':
         setUserPrefs(msg.payload);
         break;
@@ -112,13 +123,15 @@ export function useExtensionState() {
     let active = true;
     Promise.all([
       loadApiKeyConfig(),
+      loadBridgeConfig(),
       loadProfileVault(),
       loadExecutionMode(),
       loadUserPreferences(),
     ])
-      .then(([cfg, vault, mode, prefs]) => {
+      .then(([cfg, bCfg, vault, mode, prefs]) => {
         if (!active) return;
         setApiConfig(cfg);
+        setBridgeConfig(bCfg);
         setProfile(vault);
         setUserPrefs(prefs);
         setSession((prev) => ({ ...prev, mode }));
@@ -141,6 +154,30 @@ export function useExtensionState() {
     [send]
   );
 
+  const saveBridgeConfig = useCallback(
+    async (patch: Partial<BridgeConfig>) => {
+      const next: BridgeConfig = { ...bridgeConfigRef.current, ...patch };
+      setBridgeConfig(next);
+      await persistBridgeConfig(next);
+      send({ type: 'SAVE_BRIDGE_CONFIG', payload: patch });
+    },
+    [send]
+  );
+
+  const connectBridge = useCallback(
+    async (patch?: Partial<BridgeConfig>) => {
+      if (patch) {
+        const next: BridgeConfig = { ...bridgeConfigRef.current, ...patch };
+        setBridgeConfig(next);
+        await persistBridgeConfig(next);
+        send({ type: 'SAVE_BRIDGE_CONFIG', payload: patch });
+      }
+      setSession((prev) => ({ ...prev, bridgeStatus: 'connecting' }));
+      send({ type: 'CONNECT_BRIDGE' });
+    },
+    [send]
+  );
+
   const updateMode = useCallback(
     (mode: ExecutionMode) => {
       setSession((prev) => ({ ...prev, mode }));
@@ -159,6 +196,36 @@ export function useExtensionState() {
   const stopTask = useCallback(() => {
     send({ type: 'STOP_TASK' });
   }, [send]);
+
+  const submitRedWarningDecision = useCallback(
+    (decision: RedWarningDecision) => {
+      send({
+        type: 'SUBMIT_RED_WARNING_DECISION',
+        payload: decision,
+      });
+    },
+    [send]
+  );
+
+  const continueStepLimit = useCallback(
+    (pauseId: string) => {
+      send({
+        type: 'CONTINUE_STEP_LIMIT',
+        payload: { pauseId },
+      });
+    },
+    [send]
+  );
+
+  const stopStepLimit = useCallback(
+    (pauseId: string) => {
+      send({
+        type: 'STOP_STEP_LIMIT',
+        payload: { pauseId },
+      });
+    },
+    [send]
+  );
 
   const continueBudget = useCallback(
     (pauseId: string, extraTokens?: number) => {
@@ -234,6 +301,9 @@ export function useExtensionState() {
     hydrated,
     apiConfig,
     setApiConfig,
+    bridgeConfig,
+    saveBridgeConfig,
+    connectBridge,
     profile,
     updateProfile,
     userPrefs,
@@ -246,6 +316,9 @@ export function useExtensionState() {
     updateMode,
     startTask,
     stopTask,
+    submitRedWarningDecision,
+    continueStepLimit,
+    stopStepLimit,
     continueBudget,
     stopBudget,
     resetTokenCounter,

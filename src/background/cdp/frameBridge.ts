@@ -31,6 +31,7 @@ export interface FrameCollectedElement {
   frameId: string;
   frameUrl: string;
   syntheticBackendNodeId: number;
+  inShadowDom?: boolean;
   role: SpatialElementRole;
   label: string;
   value?: string;
@@ -38,6 +39,7 @@ export interface FrameCollectedElement {
   flags: SpatialElementFlag[];
   rect: SpatialRect;
   isSensitive?: boolean;
+  sensitiveKind?: SpatialElement['sensitiveKind'];
   isIrreversibleHint?: boolean;
   scrollContainerId?: string;
 }
@@ -50,6 +52,7 @@ export interface SingleFrameRawPayload {
   iframes: IframeSlotRect[];
   elements: Array<{
     localKey: string;
+    inShadowDom?: boolean;
     role: SpatialElementRole;
     label: string;
     value?: string;
@@ -57,6 +60,7 @@ export interface SingleFrameRawPayload {
     flags: SpatialElementFlag[];
     rect: SpatialRect;
     isSensitive?: boolean;
+    sensitiveKind?: SpatialElement['sensitiveKind'];
     isIrreversibleHint?: boolean;
     scrollContainerId?: string;
   }>;
@@ -305,25 +309,29 @@ export function mergeFrameResults(
     const offset = isTop ? { x: 0, y: 0 } : (offsets.get(entry.frameId) ?? { x: 0, y: 0 });
     const frameTag = isTop ? undefined : `oopif-${entry.frameId}`;
 
-    // Collect interactive elements from child/OOPIF frames (top-level elements come from CDP DOMSnapshot)
-    if (!isTop) {
-      for (const el of entry.result.elements) {
-        elements.push({
-          frameIndex: entry.frameId,
-          frameId: frameTag!,
-          frameUrl: entry.result.url,
-          syntheticBackendNodeId: computeSyntheticBackendNodeId(entry.frameId, el.localKey),
-          role: el.role,
-          label: el.label,
-          value: el.value,
-          parentContext: el.parentContext,
-          flags: el.flags,
-          rect: mapIframeRectToViewport(el.rect, offset),
-          isSensitive: el.isSensitive,
-          isIrreversibleHint: el.isIrreversibleHint,
-          scrollContainerId: el.scrollContainerId,
-        });
-      }
+    // Collect interactive elements from child/OOPIF frames (and open Shadow DOMs in top frame)
+    for (const el of entry.result.elements) {
+      if (isTop && !el.inShadowDom) continue;
+      elements.push({
+        frameIndex: isTop ? 0 : entry.frameId,
+        frameId: frameTag ?? 'top-shadow',
+        frameUrl: entry.result.url,
+        syntheticBackendNodeId: computeSyntheticBackendNodeId(
+          isTop ? 0 : entry.frameId,
+          el.localKey
+        ),
+        inShadowDom: el.inShadowDom || undefined,
+        role: el.role,
+        label: el.label,
+        value: el.value,
+        parentContext: el.parentContext,
+        flags: el.flags,
+        rect: isTop ? el.rect : mapIframeRectToViewport(el.rect, offset),
+        isSensitive: el.isSensitive,
+        sensitiveKind: el.sensitiveKind,
+        isIrreversibleHint: el.isIrreversibleHint,
+        scrollContainerId: el.scrollContainerId,
+      });
     }
 
     // Merge scroll containers with global pane IDs
@@ -404,8 +412,93 @@ function collectSingleFrameScript(): SingleFrameRawPayload {
     /\b(submit|send|pay|purchase|place\s*order|checkout|confirm\s*order|delete|remove\s*account|apply\s*now|submit\s*application|post\s*comment|publish|wire\s*transfer)\b/i;
   const PRIMARY_RE =
     /\b(apply|easy\s*apply|next|continue|submit|save|search|sign\s*in|log\s*in|confirm|review|send|checkout|pay)\b/i;
-  const SENSITIVE_RE =
-    /password|passcode|pin\b|cvv|cvc|security\s*code|card\s*number|credit\s*card|ssn|social\s*security/i;
+  const PASSWORD_RE = /password|passcode|\bpin\b|secret\s*key/i;
+  const CARD_NUMBER_RE = /card\s*num(?:ber)?|credit\s*card|debit\s*card|card\s*no\b|\bpan\b|cc[-_\s]?num/i;
+  const CVV_RE = /\bcvv\b|\bcvc\b|\bcid\b|security\s*code|card\s*code|cc[-_\s]?csc/i;
+  const IBAN_RE = /\biban\b|routing\s*num(?:ber)?|bank\s*account|account\s*num(?:ber)?|\bswift\b|\bbic\b/i;
+  const NATIONAL_ID_RE =
+    /\bssn\b|social\s*security|passport|national\s*id|tax\s*id|\btin\b|\bein\b|\bnin\b|pesel|aadhaar|driver'?s?\s*licen[cs]e|id\s*num(?:ber)?/i;
+
+  const detectSensitive = (
+    el: Element,
+    tag: string,
+    inputType: string,
+    label: string
+  ): { isSensitive: boolean; sensitiveKind?: SpatialElement['sensitiveKind'] } => {
+    const ac = (el.getAttribute('autocomplete') || '').toLowerCase();
+    const combined = `${label} ${el.getAttribute('name') || ''} ${el.id || ''} ${el.getAttribute('placeholder') || ''}`;
+    if (tag === 'input' && inputType === 'password') {
+      return { isSensitive: true, sensitiveKind: 'password' };
+    }
+    if (/current-password|new-password/.test(ac)) {
+      return { isSensitive: true, sensitiveKind: 'password' };
+    }
+    if (/cc-csc/.test(ac) || CVV_RE.test(combined)) {
+      return { isSensitive: true, sensitiveKind: 'cvv' };
+    }
+    if (/cc-number|cc-exp/.test(ac) || CARD_NUMBER_RE.test(combined)) {
+      return { isSensitive: true, sensitiveKind: 'card_number' };
+    }
+    if (IBAN_RE.test(combined)) {
+      return { isSensitive: true, sensitiveKind: 'iban' };
+    }
+    if (NATIONAL_ID_RE.test(combined)) {
+      return { isSensitive: true, sensitiveKind: 'national_id' };
+    }
+    if (PASSWORD_RE.test(combined)) {
+      return { isSensitive: true, sensitiveKind: 'password' };
+    }
+    return { isSensitive: false };
+  };
+
+  const synthesizeIconLabel = (el: Element): string => {
+    const labelledBy = el.getAttribute('aria-labelledby');
+    let labelledByText = '';
+    if (labelledBy) {
+      const root = el.getRootNode() as Document | ShadowRoot;
+      labelledByText = labelledBy
+        .trim()
+        .split(/\s+/)
+        .map((id) => root.getElementById?.(id)?.textContent?.trim() || '')
+        .filter(Boolean)
+        .join(' ');
+    }
+    const svgTitle = el.querySelector('svg title')?.textContent?.trim() || '';
+    const imgAlt = el.querySelector('img[alt]')?.getAttribute('alt')?.trim() || '';
+    const direct =
+      el.getAttribute('aria-label') ||
+      labelledByText ||
+      el.getAttribute('title') ||
+      svgTitle ||
+      imgAlt ||
+      el.getAttribute('data-testid') ||
+      el.getAttribute('data-test') ||
+      el.getAttribute('data-action') ||
+      el.getAttribute('name') ||
+      el.id;
+    if (direct && direct.trim()) {
+      const cleaned = cleanText(direct, 48);
+      if (cleaned) return cleaned;
+    }
+    const clsParts: string[] = [];
+    if (typeof el.className === 'string' && el.className) clsParts.push(el.className);
+    const iconChild = el.querySelector('svg, i, span');
+    if (iconChild) {
+      const c =
+        typeof (iconChild as HTMLElement).className === 'string'
+          ? (iconChild as HTMLElement).className
+          : iconChild.getAttribute('class') || '';
+      if (c) clsParts.push(c);
+    }
+    const tokens = clsParts.join(' ').split(/\s+/).filter(Boolean);
+    for (const tok of tokens) {
+      const m = tok.match(/^(?:icon|fa|fas|far|fab|bi|lucide|mdi|ri|ti|feather|heroicon|btn)[-_]+([a-z0-9-]+)$/i);
+      if (m && m[1] && m[1].length >= 2 && !/^(sm|md|lg|xl|xs|primary|secondary|ghost|default|active|disabled|button|btn)$/i.test(m[1])) {
+        return cleanText(m[1].toLowerCase(), 32);
+      }
+    }
+    return 'icon-button';
+  };
 
   const isVisible = (el: Element): boolean => {
     const style = window.getComputedStyle(el);
@@ -610,158 +703,246 @@ function collectSingleFrameScript(): SingleFrameRawPayload {
     proseChars += cleaned.length + 3;
   }
 
-  // 5. Collect interactive controls inside child/OOPIF frames
+  // 5. Collect interactive & acting-clickable controls inside child/OOPIF frames AND open Shadow DOMs
   const elements: SingleFrameRawPayload['elements'] = [];
-  if (!isTop) {
-    const extractParentContext = (el: Element, ownLabel: string): string | undefined => {
-      let cur: Element | null = el.parentElement;
-      for (let depth = 0; depth < 5 && cur; depth++, cur = cur.parentElement) {
-        const tag = cur.tagName.toLowerCase();
-        const role = (cur.getAttribute('role') || '').toLowerCase();
-        const cls = typeof cur.className === 'string' ? cur.className : '';
-        const isSemanticCard =
-          tag === 'article' ||
-          tag === 'li' ||
-          tag === 'tr' ||
-          role === 'listitem' ||
-          role === 'row' ||
-          role === 'article' ||
-          /card|item|row|module|lesson|activity|unit|tile/i.test(cls);
+  const collectedDomEls: Element[] = [];
+  const STRUCTURAL_SKIP = new Set([
+    'html',
+    'body',
+    'main',
+    'form',
+    'header',
+    'footer',
+    'nav',
+    'aside',
+    'ul',
+    'ol',
+    'table',
+    'thead',
+    'tbody',
+    'tfoot',
+    'script',
+    'style',
+    'noscript',
+  ]);
 
-        if (!isSemanticCard) continue;
+  const extractParentContext = (
+    el: Element,
+    ownLabel: string,
+    opts?: { allowGenericDiv?: boolean; excludedAncestors?: Set<Element> }
+  ): string | undefined => {
+    const allowGenericDiv = Boolean(opts?.allowGenericDiv);
+    const excluded = opts?.excludedAncestors;
+    const lowerOwn = ownLabel.trim().toLowerCase();
+    let cur: Element | null = el.parentElement;
+    for (let depth = 0; depth < 5 && cur; depth++, cur = cur.parentElement) {
+      if (excluded?.has(cur)) break;
+      const tag = cur.tagName.toLowerCase();
+      if (tag === 'body' || tag === 'html' || tag === 'main') break;
+      const role = (cur.getAttribute('role') || '').toLowerCase();
+      const cls = typeof cur.className === 'string' ? cur.className : '';
+      const isSemanticCard =
+        tag === 'article' ||
+        tag === 'li' ||
+        tag === 'tr' ||
+        tag === 'section' ||
+        role === 'listitem' ||
+        role === 'row' ||
+        role === 'article' ||
+        /card|item|row|module|lesson|activity|unit|tile|box|shop-box|product|panel|cell|listing|offer/i.test(cls) ||
+        (allowGenericDiv && (tag === 'div' || tag === 'td' || tag === 'figure' || tag === 'fieldset'));
 
-        const heading = cur.querySelector('h1, h2, h3, h4, [role="heading"], strong, .title');
-        let titleText = heading ? cleanText(heading.textContent, 32) : '';
-        if (!titleText) {
-          const rawCard = cleanText(cur.textContent, 64);
-          titleText = rawCard.replace(ownLabel, '').trim().slice(0, 32);
+      if (!isSemanticCard) continue;
+
+      const heading = cur.querySelector('h1, h2, h3, h4, h5, h6, [role="heading"], strong, .title, .name');
+      let titleText = heading ? cleanText(heading.textContent, 34) : '';
+      if (titleText.toLowerCase() === lowerOwn) titleText = '';
+      if (!titleText) {
+        const rawCard = cleanText(cur.textContent, 64);
+        titleText = rawCard.replace(ownLabel, '').trim().slice(0, 34);
+      }
+      const statusMatch = (cur.textContent || '').match(STATUS_BADGE_RE);
+      const statusText = statusMatch ? cleanText(statusMatch[1], 16) : '';
+
+      if (titleText && statusText && !titleText.toLowerCase().includes(statusText.toLowerCase())) {
+        return cleanText(`${titleText} · ${statusText}`, 44);
+      }
+      if (titleText) return cleanText(titleText, 44);
+    }
+    return undefined;
+  };
+
+  const findOwningPane = (el: Element): string | undefined => {
+    for (const pane of scrollPaneEls) {
+      if (pane.el.contains(el)) return pane.paneId;
+    }
+    return undefined;
+  };
+
+  let idx = 0;
+  for (const el of allElements) {
+    if (elements.length >= 80) break;
+    const inShadowDom = el.getRootNode() instanceof ShadowRoot;
+    // In top frame, only collect open Shadow DOM elements here (light DOM comes from CDP DOMSnapshot)
+    if (isTop && !inShadowDom) continue;
+
+    const tag = el.tagName.toLowerCase();
+    const roleAttr = (el.getAttribute('role') || '').toLowerCase();
+    const inputType = (el.getAttribute('type') || '').toLowerCase();
+
+    let role: SpatialElementRole | null = null;
+    if (tag === 'button' || roleAttr === 'button') role = 'btn';
+    else if (tag === 'a' && el.getAttribute('href')) role = 'link';
+    else if (tag === 'input' && inputType === 'file') role = 'file';
+    else if (tag === 'input' && inputType === 'checkbox') role = 'checkbox';
+    else if (tag === 'input' && inputType === 'radio') role = 'radio';
+    else if (tag === 'input' && inputType === 'search') role = 'search';
+    else if (tag === 'input' && (inputType === 'submit' || inputType === 'button')) role = 'btn';
+    else if (tag === 'input' && inputType !== 'hidden') role = 'input';
+    else if (tag === 'textarea') role = 'textarea';
+    else if (tag === 'select') role = 'select';
+    else if (roleAttr === 'combobox') role = 'combobox';
+    else if (roleAttr === 'checkbox') role = 'checkbox';
+    else if (roleAttr === 'radio') role = 'radio';
+    else if (roleAttr === 'switch') role = 'switch';
+    else if (roleAttr === 'tab') role = 'tab';
+    else if (!STRUCTURAL_SKIP.has(tag)) {
+      // Acting-clickable detection: cursor: pointer, inline onclick, or tabindex >= 0
+      const st = window.getComputedStyle(el);
+      const tabIdxAttr = el.getAttribute('tabindex');
+      const tabIdx = tabIdxAttr !== null ? parseInt(tabIdxAttr, 10) : Number.NaN;
+      const actsClickable =
+        st.cursor === 'pointer' ||
+        el.hasAttribute('onclick') ||
+        typeof (el as HTMLElement).onclick === 'function' ||
+        (Number.isFinite(tabIdx) && tabIdx >= 0);
+      if (actsClickable) {
+        role = 'btn';
+      }
+    }
+
+    if (!role) continue;
+
+    let targetRectEl: Element = el;
+    let boundLabelText = '';
+    if (role === 'radio' || role === 'checkbox') {
+      if (!isVisible(el)) {
+        const idAttr = el.getAttribute('id');
+        const root = el.getRootNode() as Document | ShadowRoot;
+        const associatedLabel =
+          el.closest('label') ||
+          (idAttr ? root.querySelector(`label[for="${CSS.escape(idAttr)}"]`) : null);
+        if (associatedLabel && isVisible(associatedLabel)) {
+          targetRectEl = associatedLabel;
+          boundLabelText = cleanText(
+            (associatedLabel as HTMLElement).innerText || associatedLabel.textContent,
+            56
+          );
+        } else {
+          continue;
         }
-        const statusMatch = (cur.textContent || '').match(STATUS_BADGE_RE);
-        const statusText = statusMatch ? cleanText(statusMatch[1], 16) : '';
-
-        if (titleText && statusText && !titleText.toLowerCase().includes(statusText.toLowerCase())) {
-          return cleanText(`${titleText} · ${statusText}`, 44);
-        }
-        if (titleText) return cleanText(titleText, 44);
       }
-      return undefined;
-    };
+    } else if (role !== 'file' && !isVisible(el)) {
+      continue;
+    }
 
-    const findOwningPane = (el: Element): string | undefined => {
-      for (const pane of scrollPaneEls) {
-        if (pane.el.contains(el)) return pane.paneId;
+    const r = targetRectEl.getBoundingClientRect();
+    if (role !== 'file' && (r.bottom < -80 || r.top > vh + 120)) continue;
+
+    let label = cleanText(
+      el.getAttribute('aria-label') ||
+        boundLabelText ||
+        el.getAttribute('placeholder') ||
+        el.getAttribute('title') ||
+        (el as HTMLElement).innerText ||
+        el.textContent ||
+        el.getAttribute('name'),
+      56
+    );
+    if (!label && role === 'btn') {
+      label = synthesizeIconLabel(el);
+    }
+    if (!label && role !== 'input' && role !== 'textarea' && role !== 'select' && role !== 'file') {
+      continue;
+    }
+
+    const sensitiveInfo = detectSensitive(el, tag, inputType, label);
+    const isSensitive = sensitiveInfo.isSensitive;
+
+    let value: string | undefined;
+    if (tag === 'input' || tag === 'textarea' || tag === 'select') {
+      const rawVal = (el as HTMLInputElement).value || '';
+      value = isSensitive && rawVal ? '••••' : cleanText(rawVal, 48);
+    }
+
+    const flags: SpatialElementFlag[] = [];
+    if (el.hasAttribute('required') || el.getAttribute('aria-required') === 'true') flags.push('req');
+    if (el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true') flags.push('dis');
+    if ((el as HTMLInputElement).checked || el.getAttribute('aria-checked') === 'true') flags.push('chk');
+    if (el.getAttribute('aria-selected') === 'true') flags.push('sel');
+    if (role === 'btn' && (inputType === 'submit' || PRIMARY_RE.test(label))) flags.push('pri');
+
+    const parentContext =
+      (role === 'btn' || role === 'link') && GENERIC_BTN_RE.test(label)
+        ? extractParentContext(el, label)
+        : undefined;
+
+    elements.push({
+      localKey: `${tag}:${role}:${label}:${idx++}`,
+      inShadowDom: inShadowDom || undefined,
+      role,
+      label,
+      value,
+      parentContext,
+      flags,
+      rect: {
+        x: Math.round(r.left),
+        y: Math.round(r.top),
+        w: Math.round(Math.max(1, r.width)),
+        h: Math.round(Math.max(1, r.height)),
+        cx: Math.round(r.left + Math.max(1, r.width) / 2),
+        cy: Math.round(r.top + Math.max(1, r.height) / 2),
+      },
+      isSensitive: isSensitive || undefined,
+      sensitiveKind: sensitiveInfo.sensitiveKind || undefined,
+      isIrreversibleHint:
+        ((role === 'btn' || role === 'link') && IRREVERSIBLE_RE.test(label)) || undefined,
+      scrollContainerId: findOwningPane(el),
+    });
+    collectedDomEls.push(el);
+  }
+
+  // Duplicate disambiguation pass inside this frame (handles <div class="shop-box"> & plain <div> cards)
+  const dupGroups = new Map<string, number[]>();
+  for (let i = 0; i < elements.length; i++) {
+    const key = `${elements[i].role}:${elements[i].label.trim().toLowerCase()}`;
+    const arr = dupGroups.get(key);
+    if (arr) arr.push(i);
+    else dupGroups.set(key, [i]);
+  }
+  for (const indices of dupGroups.values()) {
+    if (indices.length < 2) continue;
+    const ancCounts = new Map<Element, number>();
+    for (const i of indices) {
+      let cur = collectedDomEls[i]?.parentElement;
+      let depth = 0;
+      while (cur && depth < 10) {
+        ancCounts.set(cur, (ancCounts.get(cur) ?? 0) + 1);
+        cur = cur.parentElement;
+        depth++;
       }
-      return undefined;
-    };
-
-    let idx = 0;
-    for (const el of allElements) {
-      if (elements.length >= 60) break;
-      const tag = el.tagName.toLowerCase();
-      const roleAttr = (el.getAttribute('role') || '').toLowerCase();
-      const inputType = (el.getAttribute('type') || '').toLowerCase();
-
-      let role: SpatialElementRole | null = null;
-      if (tag === 'button' || roleAttr === 'button') role = 'btn';
-      else if (tag === 'a' && el.getAttribute('href')) role = 'link';
-      else if (tag === 'input' && inputType === 'file') role = 'file';
-      else if (tag === 'input' && inputType === 'checkbox') role = 'checkbox';
-      else if (tag === 'input' && inputType === 'radio') role = 'radio';
-      else if (tag === 'input' && inputType === 'search') role = 'search';
-      else if (tag === 'input' && (inputType === 'submit' || inputType === 'button')) role = 'btn';
-      else if (tag === 'input' && inputType !== 'hidden') role = 'input';
-      else if (tag === 'textarea') role = 'textarea';
-      else if (tag === 'select') role = 'select';
-      else if (roleAttr === 'combobox') role = 'combobox';
-      else if (roleAttr === 'checkbox') role = 'checkbox';
-      else if (roleAttr === 'radio') role = 'radio';
-      else if (roleAttr === 'switch') role = 'switch';
-      else if (roleAttr === 'tab') role = 'tab';
-
-      if (!role) continue;
-
-      let targetRectEl: Element = el;
-      let boundLabelText = '';
-      if (role === 'radio' || role === 'checkbox') {
-        if (!isVisible(el)) {
-          const idAttr = el.getAttribute('id');
-          const associatedLabel =
-            el.closest('label') ||
-            (idAttr ? document.querySelector(`label[for="${CSS.escape(idAttr)}"]`) : null);
-          if (associatedLabel && isVisible(associatedLabel)) {
-            targetRectEl = associatedLabel;
-            boundLabelText = cleanText(
-              (associatedLabel as HTMLElement).innerText || associatedLabel.textContent,
-              56
-            );
-          } else {
-            continue;
-          }
-        }
-      } else if (role !== 'file' && !isVisible(el)) {
-        continue;
+    }
+    const shared = new Set<Element>();
+    for (const [anc, cnt] of ancCounts.entries()) {
+      if (cnt > 1) shared.add(anc);
+    }
+    for (const i of indices) {
+      if (!elements[i].parentContext) {
+        elements[i].parentContext = extractParentContext(collectedDomEls[i], elements[i].label, {
+          allowGenericDiv: true,
+          excludedAncestors: shared,
+        });
       }
-
-      const r = targetRectEl.getBoundingClientRect();
-      if (role !== 'file' && (r.bottom < -80 || r.top > vh + 120)) continue;
-
-      const label = cleanText(
-        el.getAttribute('aria-label') ||
-          boundLabelText ||
-          el.getAttribute('placeholder') ||
-          el.getAttribute('title') ||
-          (el as HTMLElement).innerText ||
-          el.textContent ||
-          el.getAttribute('name'),
-        56
-      );
-      if (!label && role !== 'input' && role !== 'textarea' && role !== 'select' && role !== 'file') {
-        continue;
-      }
-
-      const isSensitive =
-        (tag === 'input' && inputType === 'password') ||
-        SENSITIVE_RE.test(label) ||
-        SENSITIVE_RE.test(el.getAttribute('name') || '');
-
-      let value: string | undefined;
-      if (tag === 'input' || tag === 'textarea' || tag === 'select') {
-        const rawVal = (el as HTMLInputElement).value || '';
-        value = isSensitive && rawVal ? '••••' : cleanText(rawVal, 48);
-      }
-
-      const flags: SpatialElementFlag[] = [];
-      if (el.hasAttribute('required') || el.getAttribute('aria-required') === 'true') flags.push('req');
-      if (el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true') flags.push('dis');
-      if ((el as HTMLInputElement).checked || el.getAttribute('aria-checked') === 'true') flags.push('chk');
-      if (el.getAttribute('aria-selected') === 'true') flags.push('sel');
-      if (role === 'btn' && (inputType === 'submit' || PRIMARY_RE.test(label))) flags.push('pri');
-
-      const parentContext =
-        (role === 'btn' || role === 'link') && GENERIC_BTN_RE.test(label)
-          ? extractParentContext(el, label)
-          : undefined;
-
-      elements.push({
-        localKey: `${tag}:${role}:${label}:${idx++}`,
-        role,
-        label,
-        value,
-        parentContext,
-        flags,
-        rect: {
-          x: Math.round(r.left),
-          y: Math.round(r.top),
-          w: Math.round(Math.max(1, r.width)),
-          h: Math.round(Math.max(1, r.height)),
-          cx: Math.round(r.left + Math.max(1, r.width) / 2),
-          cy: Math.round(r.top + Math.max(1, r.height) / 2),
-        },
-        isSensitive: isSensitive || undefined,
-        isIrreversibleHint:
-          ((role === 'btn' || role === 'link') && IRREVERSIBLE_RE.test(label)) || undefined,
-        scrollContainerId: findOwningPane(el),
-      });
     }
   }
 
@@ -1772,5 +1953,448 @@ export async function fallbackDomClickInFrame(
     return (rawResults ?? []).some((r) => r.result === true);
   } catch {
     return false;
+  }
+}
+
+export interface LiveRefLocationResult {
+  found: boolean;
+  eRef: string;
+  frameId: number;
+  rect: SpatialRect;
+  inViewport: boolean;
+  inShadowDom?: boolean;
+  occluded?: boolean;
+  coveredBy?: string;
+}
+
+/**
+ * Stamps `data-jv-ref="e<N>"` and stores isolated-world WeakRef handles onto live DOM
+ * elements across all frames and open Shadow DOMs so re-locating `e12` later finds the
+ * exact DOM node without text-guessing.
+ */
+export async function stampLiveRefsInFrames(
+  tabId: number,
+  elements: SpatialElement[]
+): Promise<number> {
+  if (typeof chrome === 'undefined' || !chrome.scripting?.executeScript) {
+    return 0;
+  }
+  const stampSpecs = elements
+    .filter((el) => el.refId > 0)
+    .map((el) => ({
+      eRef: el.eRef || `e${el.refId}`,
+      frameIndex: typeof el.frameIndex === 'number' ? el.frameIndex : 0,
+      label: el.label,
+      cx: el.rect.cx,
+      cy: el.rect.cy,
+      w: el.rect.w,
+      h: el.rect.h,
+    }));
+  if (stampSpecs.length === 0) return 0;
+
+  try {
+    // Group specs by frameIndex so child frames get their frame-local targets
+    const topRes = await chrome.scripting.executeScript({
+      target: { tabId, frameIds: [0] },
+      func: (): IframeSlotRect[] => {
+        const iframes: IframeSlotRect[] = [];
+        document.querySelectorAll('iframe').forEach((el) => {
+          const r = el.getBoundingClientRect();
+          if (r.width >= 20 && r.height >= 20) {
+            iframes.push({
+              src: el.getAttribute('src') || '',
+              name: el.getAttribute('name') || '',
+              id: el.id || '',
+              x: Math.round(r.left),
+              y: Math.round(r.top),
+              w: Math.round(r.width),
+              h: Math.round(r.height),
+            });
+          }
+        });
+        return iframes;
+      },
+    });
+    const topIframes = (topRes?.[0]?.result as IframeSlotRect[] | undefined) ?? [];
+
+    const rawResults = await chrome.scripting.executeScript({
+      target: { tabId, allFrames: true },
+      args: [stampSpecs, topIframes],
+      func: (
+        specs: Array<{
+          eRef: string;
+          frameIndex: number;
+          label: string;
+          cx: number;
+          cy: number;
+          w: number;
+          h: number;
+        }>,
+        iframes: IframeSlotRect[]
+      ): number => {
+        const isTop = window.self === window.top;
+        // Estimate this frame's top-level offset when running inside a child iframe
+        let offsetX = 0;
+        let offsetY = 0;
+        if (!isTop && iframes.length > 0) {
+          const curUrl = window.location.href;
+          const exact = iframes.find((f) => f.src && f.src === curUrl);
+          const byPath =
+            exact ||
+            iframes.find((f) => {
+              try {
+                const a = new URL(f.src);
+                const b = new URL(curUrl);
+                return a.origin === b.origin && a.pathname === b.pathname;
+              } catch {
+                return false;
+              }
+            }) ||
+            iframes.find((f) => f.w >= 80 && f.h >= 60);
+          if (byPath) {
+            offsetX = byPath.x;
+            offsetY = byPath.y;
+          }
+        }
+
+        const win = window as unknown as { __jumavoyLiveRefs?: Map<string, WeakRef<Element>> };
+        if (!win.__jumavoyLiveRefs) {
+          win.__jumavoyLiveRefs = new Map<string, WeakRef<Element>>();
+        }
+        const refMap = win.__jumavoyLiveRefs;
+
+        // Collect all visible elements across document + open Shadow DOMs
+        const allEls: Element[] = [];
+        const stack: Array<Document | ShadowRoot> = [document];
+        let count = 0;
+        while (stack.length > 0 && count < 4500) {
+          const root = stack.pop()!;
+          const list = root.querySelectorAll('*');
+          for (let i = 0; i < list.length && count < 4500; i++) {
+            const el = list[i];
+            allEls.push(el);
+            count++;
+            if ((el as HTMLElement).shadowRoot) {
+              stack.push((el as HTMLElement).shadowRoot!);
+            }
+          }
+        }
+
+        const norm = (s: string) => s.replace(/\s+/g, ' ').trim().toLowerCase();
+        const usedEls = new Set<Element>();
+        let stamped = 0;
+
+        for (const spec of specs) {
+          if (isTop && spec.frameIndex > 0) continue;
+          if (!isTop && spec.frameIndex === 0) continue;
+
+          const localCx = spec.cx - offsetX;
+          const localCy = spec.cy - offsetY;
+          const wantLbl = norm(spec.label);
+
+          let bestEl: Element | null = null;
+          let bestDist = Infinity;
+
+          for (const el of allEls) {
+            if (usedEls.has(el)) continue;
+            const r = el.getBoundingClientRect();
+            if (r.width < 1 || r.height < 1) continue;
+            const ecx = r.left + r.width / 2;
+            const ecy = r.top + r.height / 2;
+            const dist = Math.hypot(ecx - localCx, ecy - localCy);
+            if (dist > 28) continue;
+
+            const sizeDelta = Math.abs(r.width - spec.w) + Math.abs(r.height - spec.h);
+            const rawLbl = norm(
+              el.getAttribute('aria-label') ||
+                (el as HTMLElement).innerText ||
+                el.textContent ||
+                el.getAttribute('title') ||
+                el.getAttribute('placeholder') ||
+                ''
+            );
+            const lblPenalty = wantLbl && rawLbl && rawLbl.includes(wantLbl) ? 0 : 12;
+            const score = dist + sizeDelta * 0.15 + lblPenalty;
+            if (score < bestDist) {
+              bestDist = score;
+              bestEl = el;
+            }
+          }
+
+          if (bestEl) {
+            usedEls.add(bestEl);
+            try {
+              bestEl.setAttribute('data-jv-ref', spec.eRef);
+            } catch {
+              // ignore read-only attributes
+            }
+            if (typeof WeakRef !== 'undefined') {
+              refMap.set(spec.eRef, new WeakRef(bestEl));
+            }
+            stamped++;
+          }
+        }
+
+        return stamped;
+      },
+    });
+
+    return (rawResults ?? []).reduce(
+      (sum, r) => sum + (typeof r.result === 'number' ? r.result : 0),
+      0
+    );
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * Re-locates an exact stamped `e<N>` DOM node across frames & open Shadow DOMs using
+ * the isolated-world WeakRef map or `[data-jv-ref="e<N>"]` attribute, scrolls it into view,
+ * performs a Shadow-piercing occlusion check, and returns its top-level CSS viewport rect.
+ */
+export async function locateLiveRefInFrames(
+  tabId: number,
+  eRef: string,
+  frameIndex?: number
+): Promise<LiveRefLocationResult | null> {
+  if (typeof chrome === 'undefined' || !chrome.scripting?.executeScript) {
+    return null;
+  }
+  const canonicalRef = eRef.startsWith('e') ? eRef : `e${eRef}`;
+
+  try {
+    const target: chrome.scripting.InjectionTarget =
+      typeof frameIndex === 'number' && frameIndex >= 0
+        ? { tabId, frameIds: [frameIndex] }
+        : { tabId, allFrames: true };
+
+    const rawResults = await chrome.scripting.executeScript({
+      target,
+      args: [canonicalRef],
+      func: (
+        refKey: string
+      ): {
+        url: string;
+        localRect: SpatialRect;
+        inFrameViewport: boolean;
+        inShadowDom: boolean;
+        occluded: boolean;
+        coveredBy?: string;
+      } | null => {
+        const win = window as unknown as { __jumavoyLiveRefs?: Map<string, WeakRef<Element>> };
+        let el: Element | null = win.__jumavoyLiveRefs?.get(refKey)?.deref() ?? null;
+        if (el && !el.isConnected) {
+          el = null;
+        }
+
+        if (!el) {
+          // Search document + open Shadow DOMs for [data-jv-ref="e<N>"]
+          const stack: Array<Document | ShadowRoot> = [document];
+          let guard = 0;
+          while (stack.length > 0 && guard < 400 && !el) {
+            const root = stack.pop()!;
+            guard++;
+            const found = root.querySelector(`[data-jv-ref="${refKey}"]`);
+            if (found) {
+              el = found;
+              break;
+            }
+            const hosts = root.querySelectorAll('*');
+            for (let i = 0; i < hosts.length; i++) {
+              const sr = (hosts[i] as HTMLElement).shadowRoot;
+              if (sr) stack.push(sr);
+            }
+          }
+        }
+
+        if (!el || !el.isConnected) return null;
+
+        // Scroll scrollable ancestors into view
+        let anc: Element | null = el.parentElement;
+        while (anc && anc !== document.documentElement) {
+          const st = window.getComputedStyle(anc);
+          if (
+            anc instanceof HTMLElement &&
+            (st.overflowY === 'auto' || st.overflowY === 'scroll' || st.overflowY === 'overlay') &&
+            anc.scrollHeight > anc.clientHeight + 4
+          ) {
+            const br = el.getBoundingClientRect();
+            const ar = anc.getBoundingClientRect();
+            if (br.top < ar.top + 8 || br.bottom > ar.bottom - 8) {
+              anc.scrollTop += br.top - ar.top - ar.height / 2 + br.height / 2;
+            }
+          }
+          anc = anc.parentElement;
+        }
+        try {
+          el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'nearest' });
+        } catch {
+          // ignore
+        }
+
+        const r = el.getBoundingClientRect();
+        if (r.width < 1 || r.height < 1) return null;
+
+        const vw = window.innerWidth || document.documentElement?.clientWidth || 1280;
+        const vh = window.innerHeight || document.documentElement?.clientHeight || 800;
+        const localRect: SpatialRect = {
+          x: Math.round(r.left),
+          y: Math.round(r.top),
+          w: Math.round(Math.max(1, r.width)),
+          h: Math.round(Math.max(1, r.height)),
+          cx: Math.round(r.left + Math.max(1, r.width) / 2),
+          cy: Math.round(r.top + Math.max(1, r.height) / 2),
+        };
+        const inFrameViewport =
+          localRect.cx >= 0 && localRect.cx <= vw && localRect.cy >= 0 && localRect.cy <= vh;
+
+        // Shadow-piercing occlusion check at center point
+        let occluded = false;
+        let coveredBy: string | undefined;
+        if (inFrameViewport) {
+          let hit: Element | null = document.elementFromPoint(localRect.cx, localRect.cy);
+          let depth = 0;
+          while (hit && (hit as HTMLElement).shadowRoot && depth < 12) {
+            const inner: Element | null = (hit as HTMLElement).shadowRoot!.elementFromPoint(
+              localRect.cx,
+              localRect.cy
+            );
+            if (!inner || inner === hit) break;
+            hit = inner;
+            depth++;
+          }
+
+          const isSameOrComposedAncestor = (a: Node, b: Node): boolean => {
+            let cur: Node | null = b;
+            let steps = 0;
+            while (cur && steps < 60) {
+              if (cur === a) return true;
+              if (cur.parentNode) {
+                cur = cur.parentNode;
+              } else if (cur instanceof ShadowRoot) {
+                cur = cur.host;
+              } else {
+                break;
+              }
+              steps++;
+            }
+            return false;
+          };
+
+          if (!hit) {
+            occluded = true;
+            coveredBy = 'offscreen';
+          } else {
+            const unoccluded =
+              hit === el || isSameOrComposedAncestor(el, hit) || isSameOrComposedAncestor(hit, el);
+            if (!unoccluded) {
+              occluded = true;
+              const tag = (hit.tagName || 'element').toLowerCase();
+              const idPart = hit.id ? `#${hit.id}` : '';
+              const txt = (
+                hit.getAttribute('aria-label') ||
+                (hit as HTMLElement).innerText ||
+                hit.textContent ||
+                ''
+              )
+                .replace(/\s+/g, ' ')
+                .trim()
+                .slice(0, 40);
+              coveredBy = txt ? `${tag}${idPart} ("${txt}")` : `${tag}${idPart}`;
+            }
+          }
+        }
+
+        return {
+          url: window.location.href,
+          localRect,
+          inFrameViewport,
+          inShadowDom: el.getRootNode() instanceof ShadowRoot,
+          occluded,
+          coveredBy,
+        };
+      },
+    });
+
+    const hit = (rawResults ?? []).find((r) => r.result);
+    if (!hit?.result) return null;
+    const hitFrameId = typeof hit.frameId === 'number' ? hit.frameId : (frameIndex ?? 0);
+    const payload = hit.result as {
+      url: string;
+      localRect: SpatialRect;
+      inFrameViewport: boolean;
+      inShadowDom: boolean;
+      occluded: boolean;
+      coveredBy?: string;
+    };
+
+    if (hitFrameId <= 0) {
+      return {
+        found: true,
+        eRef: canonicalRef,
+        frameId: 0,
+        rect: payload.localRect,
+        inViewport: payload.inFrameViewport,
+        inShadowDom: payload.inShadowDom,
+        occluded: payload.occluded,
+        coveredBy: payload.coveredBy,
+      };
+    }
+
+    const topRes = await chrome.scripting.executeScript({
+      target: { tabId, frameIds: [0] },
+      func: (): { iframes: IframeSlotRect[]; vw: number; vh: number } => {
+        const iframes: IframeSlotRect[] = [];
+        document.querySelectorAll('iframe').forEach((el) => {
+          const r = el.getBoundingClientRect();
+          if (r.width >= 20 && r.height >= 20) {
+            iframes.push({
+              src: el.getAttribute('src') || '',
+              name: el.getAttribute('name') || '',
+              id: el.id || '',
+              x: Math.round(r.left),
+              y: Math.round(r.top),
+              w: Math.round(r.width),
+              h: Math.round(r.height),
+            });
+          }
+        });
+        return {
+          iframes,
+          vw: window.innerWidth || document.documentElement?.clientWidth || 1280,
+          vh: window.innerHeight || document.documentElement?.clientHeight || 800,
+        };
+      },
+    });
+    const topData = topRes?.[0]?.result as
+      | { iframes: IframeSlotRect[]; vw: number; vh: number }
+      | undefined;
+    const offsets = resolveFrameOffsets(topData?.iframes ?? [], [
+      { frameId: hitFrameId, url: payload.url },
+    ]);
+    const offset = offsets.get(hitFrameId) ?? { x: 0, y: 0 };
+    const mapped = mapIframeRectToViewport(payload.localRect, offset);
+    const vw = topData?.vw ?? 1280;
+    const vh = topData?.vh ?? 800;
+    const inTopViewport =
+      payload.inFrameViewport &&
+      mapped.cx >= 0 &&
+      mapped.cx <= vw &&
+      mapped.cy >= 0 &&
+      mapped.cy <= vh;
+
+    return {
+      found: true,
+      eRef: canonicalRef,
+      frameId: hitFrameId,
+      rect: mapped,
+      inViewport: inTopViewport,
+      inShadowDom: payload.inShadowDom,
+      occluded: payload.occluded,
+      coveredBy: payload.coveredBy,
+    };
+  } catch {
+    return null;
   }
 }

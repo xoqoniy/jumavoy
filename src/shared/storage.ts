@@ -1,5 +1,6 @@
 import type {
   ApiKeyConfig,
+  BridgeConfig,
   ExecutionMode,
   ProfileVault,
   SessionState,
@@ -7,6 +8,7 @@ import type {
 } from './types';
 import {
   DEFAULT_API_CONFIG,
+  DEFAULT_BRIDGE_CONFIG,
   DEFAULT_PROFILE_VAULT,
   DEFAULT_USER_PREFS,
   STORAGE_KEYS,
@@ -29,6 +31,22 @@ export async function loadApiKeyConfig(): Promise<ApiKeyConfig> {
 export async function saveApiKeyConfig(config: ApiKeyConfig): Promise<void> {
   await chrome.storage.local.set({
     [STORAGE_KEYS.API_CONFIG]: config,
+  });
+}
+
+export async function loadBridgeConfig(): Promise<BridgeConfig> {
+  const result = await chrome.storage.local.get(STORAGE_KEYS.BRIDGE_CONFIG);
+  const saved = result[STORAGE_KEYS.BRIDGE_CONFIG] as Partial<BridgeConfig> | undefined;
+  if (!saved) return { ...DEFAULT_BRIDGE_CONFIG };
+  return {
+    ...DEFAULT_BRIDGE_CONFIG,
+    ...saved,
+  };
+}
+
+export async function saveBridgeConfig(config: BridgeConfig): Promise<void> {
+  await chrome.storage.local.set({
+    [STORAGE_KEYS.BRIDGE_CONFIG]: config,
   });
 }
 

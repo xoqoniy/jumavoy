@@ -24,6 +24,7 @@ import {
   collectAllFramesData,
   fallbackDomClickInFrame,
   findOnPageAcrossFrames,
+  locateLiveRefInFrames,
   rankAndFilterFindMatches,
   scrollContainerByDelta,
   scrollElementInFrameAndGetTopRect,
@@ -120,6 +121,96 @@ async function resolveRemoteObjectId(tabId: number, backendNodeId: number): Prom
   } catch {
     return null;
   }
+}
+
+/**
+ * Pure helper: converts CSS pixels (e.g. getBoundingClientRect / DOM.getContentQuads)
+ * into CDP Viewport DIPs for `Input.dispatchMouseEvent`.
+ */
+export function cssToViewportDip(
+  x: number,
+  y: number,
+  zoom: number
+): { x: number; y: number } {
+  const safeZoom = Number.isFinite(zoom) && zoom > 0 ? zoom : 1;
+  return {
+    x: Math.round(x * safeZoom * 100) / 100,
+    y: Math.round(y * safeZoom * 100) / 100,
+  };
+}
+
+/**
+ * Pure helper: converts CDP Viewport DIPs back into CSS pixels for `document.elementFromPoint`.
+ */
+export function dipToCss(
+  x: number,
+  y: number,
+  zoom: number
+): { x: number; y: number } {
+  const safeZoom = Number.isFinite(zoom) && zoom > 0 ? zoom : 1;
+  return {
+    x: Math.round((x / safeZoom) * 100) / 100,
+    y: Math.round((y / safeZoom) * 100) / 100,
+  };
+}
+
+/**
+ * Resolves the active browser zoom factor for `tabId` using `chrome.tabs.getZoom`,
+ * falling back to CDP `Page.getLayoutMetrics` (`layoutViewport / cssVisualViewport`),
+ * and finally `1`.
+ */
+export async function getTabZoomFactor(tabId: number): Promise<number> {
+  try {
+    if (typeof chrome !== 'undefined' && typeof chrome.tabs?.getZoom === 'function') {
+      const z = await chrome.tabs.getZoom(tabId);
+      if (typeof z === 'number' && Number.isFinite(z) && z > 0) {
+        return z;
+      }
+    }
+  } catch {
+    // Fall through to CDP layout metrics fallback
+  }
+
+  try {
+    const metrics = await debuggerManager.sendCommand<{
+      layoutViewport?: { clientWidth?: number };
+      cssVisualViewport?: { clientWidth?: number };
+      cssLayoutViewport?: { clientWidth?: number };
+    }>(tabId, 'Page.getLayoutMetrics');
+    const layoutW = metrics?.layoutViewport?.clientWidth;
+    const cssW = metrics?.cssLayoutViewport?.clientWidth ?? metrics?.cssVisualViewport?.clientWidth;
+    if (
+      typeof layoutW === 'number' &&
+      typeof cssW === 'number' &&
+      layoutW > 0 &&
+      cssW > 0
+    ) {
+      const ratio = layoutW / cssW;
+      if (Number.isFinite(ratio) && ratio > 0.2 && ratio < 10) {
+        return Math.round(ratio * 1000) / 1000;
+      }
+    }
+  } catch {
+    // Default to 1
+  }
+
+  return 1;
+}
+
+/**
+ * Pure helper: formats a human-readable blocker description for an occluding element,
+ * e.g. `div#cookie-banner ("Accept cookies")`.
+ */
+export function formatCovererDescription(el: {
+  tagName?: string;
+  id?: string;
+  textContent?: string | null;
+  ariaLabel?: string | null;
+}): string {
+  const tag = (el.tagName || 'element').toLowerCase();
+  const idPart = el.id ? `#${el.id}` : '';
+  const raw = (el.ariaLabel || el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 40);
+  return raw ? `${tag}${idPart} ("${raw}")` : `${tag}${idPart}`;
 }
 
 /**
@@ -278,34 +369,96 @@ async function scrollElementAncestorsIntoView(
   return objId;
 }
 
-async function checkElementOccludedAtPoint(
+export interface OcclusionCheckResult {
+  occluded: boolean;
+  coveredBy?: string;
+}
+
+/**
+ * Shadow-piercing occlusion check at CDP Viewport DIP coordinates `(cx, cy)`.
+ * Converts DIPs back to CSS px (`/ zoom`) before calling `document.elementFromPoint`,
+ * recursively pierces open `shadowRoot.elementFromPoint`, checks composed `parentNode`/`host`
+ * ancestry so Shadow DOM controls are never falsely flagged as occluded, and reports
+ * `coveredBy` (e.g. `div#cookie-banner ("Accept cookies")`) when genuinely covered.
+ */
+export async function checkElementOccludedAtPoint(
   tabId: number,
   objId: string | null,
   cx: number,
-  cy: number
-): Promise<boolean> {
-  if (!objId) return false;
+  cy: number,
+  zoom = 1
+): Promise<OcclusionCheckResult> {
+  if (!objId) return { occluded: false };
+  const cssPt = dipToCss(cx, cy, zoom);
   try {
     const res = await debuggerManager.sendCommand<{
-      result?: { value?: { occluded?: boolean } | unknown };
+      result?: { value?: { occluded?: boolean; coveredBy?: string } | unknown };
     }>(tabId, 'Runtime.callFunctionOn', {
       objectId: objId,
       returnByValue: true,
-      arguments: [{ value: cx }, { value: cy }],
+      arguments: [{ value: cssPt.x }, { value: cssPt.y }],
       functionDeclaration: `function(x, y) {
-        const hit = document.elementFromPoint(x, y);
-        if (!hit) return { occluded: true };
-        const unoccluded = hit === this || this.contains(hit) || hit.contains(this);
-        return { occluded: !unoccluded };
+        let hit = document.elementFromPoint(x, y);
+        let depth = 0;
+        while (hit && hit.shadowRoot && depth < 12) {
+          const inner = hit.shadowRoot.elementFromPoint(x, y);
+          if (!inner || inner === hit) break;
+          hit = inner;
+          depth++;
+        }
+        if (!hit) return { occluded: true, coveredBy: 'offscreen' };
+
+        const isComposedAncestor = (anc, node) => {
+          let cur = node;
+          let guard = 0;
+          while (cur && guard < 60) {
+            if (cur === anc) return true;
+            if (cur.parentNode) {
+              cur = cur.parentNode;
+            } else if (cur.host) {
+              cur = cur.host;
+            } else {
+              break;
+            }
+            guard++;
+          }
+          return false;
+        };
+
+        const unoccluded =
+          hit === this ||
+          (typeof this.contains === 'function' && this.contains(hit)) ||
+          (typeof hit.contains === 'function' && hit.contains(this)) ||
+          isComposedAncestor(this, hit) ||
+          isComposedAncestor(hit, this);
+
+        if (unoccluded) return { occluded: false };
+
+        const tag = (hit.tagName || 'element').toLowerCase();
+        const idPart = hit.id ? '#' + hit.id : '';
+        const rawTxt =
+          (typeof hit.getAttribute === 'function' && hit.getAttribute('aria-label')) ||
+          hit.innerText ||
+          hit.textContent ||
+          '';
+        const txt = String(rawTxt).replace(/\\s+/g, ' ').trim().slice(0, 40);
+        const coveredBy = txt ? tag + idPart + ' ("' + txt + '")' : tag + idPart;
+        return { occluded: true, coveredBy };
       }`,
     });
     const val = res.result?.value;
     if (val && typeof val === 'object' && 'occluded' in val) {
-      return Boolean((val as { occluded?: boolean }).occluded);
+      const parsed = val as { occluded?: boolean; coveredBy?: string };
+      return {
+        occluded: Boolean(parsed.occluded),
+        ...(typeof parsed.coveredBy === 'string' && parsed.coveredBy
+          ? { coveredBy: parsed.coveredBy }
+          : {}),
+      };
     }
-    return false;
+    return { occluded: false };
   } catch {
-    return false;
+    return { occluded: false };
   }
 }
 
@@ -363,6 +516,73 @@ async function dispatchDomClickFallback(
   });
 }
 
+/**
+ * Computes the center of the largest valid quad from CDP `DOM.getContentQuads`
+ * (handles wrapped inline links and CSS-transformed elements accurately).
+ */
+function pickBestQuadCenter(quads: number[][] | undefined): { cx: number; cy: number } | null {
+  if (!Array.isArray(quads) || quads.length === 0) return null;
+  let bestCenter: { cx: number; cy: number } | null = null;
+  let bestArea = -1;
+
+  for (const q of quads) {
+    if (!Array.isArray(q) || q.length < 8) continue;
+    const xs = [q[0], q[2], q[4], q[6]];
+    const ys = [q[1], q[3], q[5], q[7]];
+    if (xs.some((v) => !Number.isFinite(v)) || ys.some((v) => !Number.isFinite(v))) continue;
+    const w = Math.max(...xs) - Math.min(...xs);
+    const h = Math.max(...ys) - Math.min(...ys);
+    const area = w * h;
+    if (area > bestArea) {
+      bestArea = area;
+      bestCenter = {
+        cx: Math.round((q[0] + q[2] + q[4] + q[6]) / 4),
+        cy: Math.round((q[1] + q[3] + q[5] + q[7]) / 4),
+      };
+    }
+  }
+  return bestCenter;
+}
+
+async function getLiveElementCssCenter(
+  tabId: number,
+  backendNodeId: number
+): Promise<{ cx: number; cy: number } | null> {
+  // Primary: DOM.getContentQuads (exact clickable quad even for wrapped inline links & CSS transforms)
+  try {
+    const res = await debuggerManager.sendCommand<{ quads?: number[][] }>(
+      tabId,
+      'DOM.getContentQuads',
+      { backendNodeId }
+    );
+    const quadCenter = pickBestQuadCenter(res?.quads);
+    if (quadCenter) return quadCenter;
+  } catch {
+    // Fall through to DOM.getBoxModel
+  }
+
+  // Fallback: DOM.getBoxModel
+  try {
+    const box = await debuggerManager.sendCommand<{
+      model?: { border?: number[] };
+    }>(tabId, 'DOM.getBoxModel', {
+      backendNodeId,
+    });
+    const border = box?.model?.border;
+    if (border && border.length >= 8) {
+      const cx = Math.round((border[0] + border[2] + border[4] + border[6]) / 4);
+      const cy = Math.round((border[1] + border[3] + border[5] + border[7]) / 4);
+      if (Number.isFinite(cx) && Number.isFinite(cy)) {
+        return { cx, cy };
+      }
+    }
+  } catch {
+    // Caller falls back to snapshot coordinates
+  }
+
+  return null;
+}
+
 async function refreshElementCenter(
   tabId: number,
   el: SpatialElement,
@@ -377,29 +597,23 @@ async function refreshElementCenter(
   }
 
   if (!(typeof el.frameIndex === 'number' && el.frameIndex > 0)) {
-    try {
-      const box = await debuggerManager.sendCommand<{
-        model?: { border?: number[] };
-      }>(tabId, 'DOM.getBoxModel', {
-        backendNodeId: el.backendNodeId,
-      });
-      const border = box.model?.border;
-      if (border && border.length >= 8) {
-        const cx = Math.round((border[0] + border[2] + border[4] + border[6]) / 4);
-        const cy = Math.round((border[1] + border[3] + border[5] + border[7]) / 4);
-        if (Number.isFinite(cx) && Number.isFinite(cy)) {
-          return { cx, cy, objId };
-        }
-      }
-    } catch {
-      // Fallback to snapshot coordinates
+    const liveCenter = await getLiveElementCssCenter(tabId, el.backendNodeId);
+    if (liveCenter) {
+      return { cx: liveCenter.cx, cy: liveCenter.cy, objId };
     }
   }
 
   return { cx: el.rect.cx, cy: el.rect.cy, objId };
 }
 
-async function dispatchTrustedClick(tabId: number, cx: number, cy: number): Promise<void> {
+async function dispatchTrustedClick(
+  tabId: number,
+  cx: number,
+  cy: number,
+  opts?: { doubleClick?: boolean; button?: 'left' | 'right' | 'middle' }
+): Promise<void> {
+  const btn = opts?.button ?? 'left';
+  const buttonsMask = btn === 'right' ? 2 : btn === 'middle' ? 4 : 1;
   await debuggerManager.sendCommand(tabId, 'Input.dispatchMouseEvent', {
     type: 'mouseMoved',
     x: cx,
@@ -413,8 +627,8 @@ async function dispatchTrustedClick(tabId: number, cx: number, cy: number): Prom
     type: 'mousePressed',
     x: cx,
     y: cy,
-    button: 'left',
-    buttons: 1,
+    button: btn,
+    buttons: buttonsMask,
     clickCount: 1,
     modifiers: 0,
     pointerType: 'mouse',
@@ -423,12 +637,34 @@ async function dispatchTrustedClick(tabId: number, cx: number, cy: number): Prom
     type: 'mouseReleased',
     x: cx,
     y: cy,
-    button: 'left',
+    button: btn,
     buttons: 0,
     clickCount: 1,
     modifiers: 0,
     pointerType: 'mouse',
   });
+  if (opts?.doubleClick) {
+    await debuggerManager.sendCommand(tabId, 'Input.dispatchMouseEvent', {
+      type: 'mousePressed',
+      x: cx,
+      y: cy,
+      button: btn,
+      buttons: buttonsMask,
+      clickCount: 2,
+      modifiers: 0,
+      pointerType: 'mouse',
+    });
+    await debuggerManager.sendCommand(tabId, 'Input.dispatchMouseEvent', {
+      type: 'mouseReleased',
+      x: cx,
+      y: cy,
+      button: btn,
+      buttons: 0,
+      clickCount: 2,
+      modifiers: 0,
+      pointerType: 'mouse',
+    });
+  }
 }
 
 async function dispatchKeyPress(tabId: number, keyName: string): Promise<void> {
@@ -916,13 +1152,14 @@ export async function executeMacroBatch(options: ExecuteMacroOptions): Promise<M
       switch (step.action) {
         case 'click': {
           const isOopif = typeof targetEl!.frameIndex === 'number' && targetEl!.frameIndex > 0;
+          const zoom = await getTabZoomFactor(tabId);
           let inViewport = false;
           let objId: string | null = null;
           let occluded = false;
 
           if (isOopif) {
             // R3: Scroll inside the iframe, get fresh mapped top-level viewport coords,
-            // and dispatch trusted CDP Input.dispatchMouseEvent when in viewport!
+            // normalize CSS -> Viewport DIPs (* zoom), and dispatch trusted CDP Input.dispatchMouseEvent!
             const liveIframeRect = await scrollElementInFrameAndGetTopRect(
               tabId,
               targetEl!.frameIndex!,
@@ -943,8 +1180,9 @@ export async function executeMacroBatch(options: ExecuteMacroOptions): Promise<M
             }
 
             if (inViewport) {
-              await dispatchTrustedClick(tabId, coords.cx, coords.cy);
-              // Self-heal if browser zoom (!= 100%) or fullscreen resize caused CDP coords to miss
+              const dip = cssToViewportDip(coords.cx, coords.cy, zoom);
+              await dispatchTrustedClick(tabId, dip.x, dip.y);
+              // Self-heal if fullscreen resize or overlay caused CDP coords to miss
               if (beforeSig) {
                 await sleep(140, signal);
                 const midSig = await capturePageSignature(tabId, targetEl);
@@ -980,21 +1218,24 @@ export async function executeMacroBatch(options: ExecuteMacroOptions): Promise<M
               inViewport = isPointInViewport(coords.cx, coords.cy, snapshot.viewport);
             }
 
+            const dip = cssToViewportDip(coords.cx, coords.cy, zoom);
+
             if (inViewport) {
               if (!objId && targetEl!.backendNodeId > 0) {
                 objId = await resolveRemoteObjectId(tabId, targetEl!.backendNodeId);
               }
-              occluded = await checkElementOccludedAtPoint(tabId, objId, coords.cx, coords.cy);
+              const occCheck = await checkElementOccludedAtPoint(tabId, objId, dip.x, dip.y, zoom);
+              occluded = occCheck.occluded;
             }
 
             if (!inViewport || occluded) {
               const fallbackOk = await dispatchDomClickFallback(tabId, targetEl!, objId, coords);
               clickFallbackUsed = true;
               if (!fallbackOk && inViewport) {
-                await dispatchTrustedClick(tabId, coords.cx, coords.cy);
+                await dispatchTrustedClick(tabId, dip.x, dip.y);
               }
             } else {
-              await dispatchTrustedClick(tabId, coords.cx, coords.cy);
+              await dispatchTrustedClick(tabId, dip.x, dip.y);
             }
           }
           await sleep(160, signal);
@@ -1519,4 +1760,286 @@ export async function readPageSection(
 
   const page = paginateSectionText(rawText, maxChars, chunkIndex);
   return `<SECTION_TEXT scope="${scope}" chunk="${page.chunkIndex + 1}/${page.totalChunks}"${page.hasMore ? ' more_chunks="true"' : ''}>\n${page.chunk}\n</SECTION_TEXT>`;
+}
+
+export interface ClickByRefOptions {
+  settleMs?: number;
+  signal?: AbortSignal;
+  doubleClick?: boolean;
+  button?: 'left' | 'right' | 'middle';
+}
+
+export interface ClickByRefResult {
+  ok: boolean;
+  /** Alias for `ok` used by MCP tool dispatcher */
+  success: boolean;
+  ref: string;
+  targetLabel?: string;
+  stale?: boolean;
+  coveredBy?: string;
+  coords?: { cx: number; cy: number };
+  zoom?: number;
+  effect?: ActionEffectKind;
+  effectDetail?: string;
+  error?: string;
+}
+
+function parseRefString(refStr: string | number): { refId: number; eRef: string } | null {
+  const cleaned = String(refStr ?? '').trim();
+  const match = cleaned.match(/^e?(\d+)$/i);
+  if (!match) return null;
+  const refId = parseInt(match[1], 10);
+  if (!Number.isFinite(refId) || refId <= 0) return null;
+  return { refId, eRef: `e${refId}` };
+}
+
+/**
+ * Precision MCP ref clicker (`clickElementByRef`):
+ * 1. Resolves `e<N>` from the current snapshot or persistent ElementRegistry.
+ * 2. Re-locates the exact live DOM node (via stamped `data-jv-ref` / WeakRef inside
+ *    iframes & Shadow DOMs, or `DOM.resolveNode` + `isConnected` check in main frame).
+ *    If stale/detached, returns `{ ok: false, stale: true }` so the caller captures a fresh snapshot.
+ * 3. Scrolls into view and computes the live clickable quad center via `DOM.getContentQuads`
+ *    (falling back to `DOM.getBoxModel`).
+ * 4. Runs a Shadow-piercing occlusion check; if covered by an unrelated overlay (e.g. `#cookie-banner`),
+ *    returns `{ ok: false, coveredBy }` instead of silently clicking underneath.
+ * 5. Converts CSS px -> CDP Viewport DIPs (`* zoom`), dispatches real trusted
+ *    `Input.dispatchMouseEvent`, waits for page settle, and returns what changed.
+ */
+export async function clickElementByRef(
+  tabId: number,
+  refStr: string | number,
+  snapshot: SpatialSnapshot,
+  registry?: ElementRegistry,
+  opts?: ClickByRefOptions
+): Promise<ClickByRefResult>;
+export async function clickElementByRef(
+  tabId: number,
+  snapshot: SpatialSnapshot,
+  refStr: string | number,
+  opts?: ClickByRefOptions
+): Promise<ClickByRefResult>;
+export async function clickElementByRef(
+  tabId: number,
+  refOrSnapshot: string | number | SpatialSnapshot,
+  snapshotOrRef: SpatialSnapshot | string | number,
+  registryOrOpts?: ElementRegistry | ClickByRefOptions,
+  maybeOpts?: ClickByRefOptions
+): Promise<ClickByRefResult> {
+  const isSnapSecond = typeof refOrSnapshot === 'string' || typeof refOrSnapshot === 'number';
+  const refStr: string | number = isSnapSecond ? refOrSnapshot : (snapshotOrRef as string | number);
+  const snapshot: SpatialSnapshot = isSnapSecond
+    ? (snapshotOrRef as SpatialSnapshot)
+    : (refOrSnapshot as SpatialSnapshot);
+  const registry: ElementRegistry | undefined =
+    registryOrOpts instanceof ElementRegistry ? registryOrOpts : undefined;
+  const opts: ClickByRefOptions | undefined =
+    maybeOpts ?? (registryOrOpts instanceof ElementRegistry ? undefined : registryOrOpts);
+
+  const parsed = parseRefString(refStr);
+  if (!parsed) {
+    return {
+      ok: false,
+      success: false,
+      ref: String(refStr ?? ''),
+      stale: true,
+      error: `Invalid ref "${refStr}". Expected format "e12".`,
+    };
+  }
+  const { refId, eRef } = parsed;
+
+  let targetEl =
+    snapshot.elements.find((e) => e.eRef === eRef || e.refId === refId) ??
+    (registry?.getByRef(refId) ? registry.toSpatialElement(registry.getByRef(refId)!) : undefined);
+
+  if (!targetEl) {
+    return {
+      ok: false,
+      success: false,
+      ref: eRef,
+      stale: true,
+      error: `Element ${eRef} not found in current snapshot or registry.`,
+    };
+  }
+
+  const beforeSig = await capturePageSignature(tabId, targetEl);
+  const zoom = await getTabZoomFactor(tabId);
+  const isOopif = typeof targetEl.frameIndex === 'number' && targetEl.frameIndex > 0;
+
+  let cssCx = targetEl.rect.cx;
+  let cssCy = targetEl.rect.cy;
+  let dipPt = cssToViewportDip(cssCx, cssCy, zoom);
+
+  if (isOopif || targetEl.inShadowDom || targetEl.backendNodeId <= 0) {
+    // Re-locate exact DOM node via live ref stamp (data-jv-ref / isolated-world WeakRef)
+    const liveLoc = await locateLiveRefInFrames(
+      tabId,
+      eRef,
+      isOopif ? targetEl.frameIndex : undefined
+    );
+
+    if (liveLoc && liveLoc.found) {
+      cssCx = liveLoc.rect.cx;
+      cssCy = liveLoc.rect.cy;
+      dipPt = cssToViewportDip(cssCx, cssCy, zoom);
+      if (liveLoc.occluded && liveLoc.coveredBy) {
+        return {
+          ok: false,
+          success: false,
+          ref: eRef,
+          targetLabel: targetEl.label,
+          coveredBy: liveLoc.coveredBy,
+          coords: { cx: dipPt.x, cy: dipPt.y },
+          zoom,
+          error: `Element ${eRef} is covered by ${liveLoc.coveredBy}.`,
+        };
+      }
+    } else if (isOopif) {
+      // Fallback to frame scroll + top-rect mapping
+      const iframeRect = await scrollElementInFrameAndGetTopRect(tabId, targetEl.frameIndex!, {
+        text: targetEl.label,
+        parentContext: targetEl.parentContext,
+      });
+      if (!iframeRect) {
+        return {
+          ok: false,
+          success: false,
+          ref: eRef,
+          targetLabel: targetEl.label,
+          stale: true,
+          error: `Element ${eRef} in iframe ${targetEl.frameIndex} is stale or detached.`,
+        };
+      }
+      cssCx = iframeRect.cx;
+      cssCy = iframeRect.cy;
+      dipPt = cssToViewportDip(cssCx, cssCy, zoom);
+    } else if (targetEl.backendNodeId <= 0) {
+      return {
+        ok: false,
+        success: false,
+        ref: eRef,
+        targetLabel: targetEl.label,
+        stale: true,
+        error: `Element ${eRef} is detached or no longer present.`,
+      };
+    }
+  }
+
+  // Main-frame / same-origin CDP path: verify node is live & connected, scroll, getContentQuads, check occlusion
+  if (!isOopif && targetEl.backendNodeId > 0) {
+    let objId = await resolveRemoteObjectId(tabId, targetEl.backendNodeId);
+    if (!objId) {
+      // Try live ref stamp before declaring stale
+      const liveLoc = await locateLiveRefInFrames(tabId, eRef, 0);
+      if (!liveLoc?.found) {
+        return {
+          ok: false,
+          success: false,
+          ref: eRef,
+          targetLabel: targetEl.label,
+          stale: true,
+          error: `Element ${eRef} (backendNodeId=${targetEl.backendNodeId}) is detached or stale.`,
+        };
+      }
+      cssCx = liveLoc.rect.cx;
+      cssCy = liveLoc.rect.cy;
+      dipPt = cssToViewportDip(cssCx, cssCy, zoom);
+      if (liveLoc.occluded && liveLoc.coveredBy) {
+        return {
+          ok: false,
+          success: false,
+          ref: eRef,
+          targetLabel: targetEl.label,
+          coveredBy: liveLoc.coveredBy,
+          coords: { cx: dipPt.x, cy: dipPt.y },
+          zoom,
+          error: `Element ${eRef} is covered by ${liveLoc.coveredBy}.`,
+        };
+      }
+    } else {
+      // Verify the resolved DOM node is still connected to the document
+      const connCheck = await debuggerManager
+        .sendCommand<{ result?: { value?: boolean } }>(tabId, 'Runtime.callFunctionOn', {
+          objectId: objId,
+          returnByValue: true,
+          functionDeclaration: `function() { return this.isConnected !== false; }`,
+        })
+        .catch(() => ({ result: { value: true } }));
+
+      if (connCheck.result?.value === false) {
+        return {
+          ok: false,
+          success: false,
+          ref: eRef,
+          targetLabel: targetEl.label,
+          stale: true,
+          error: `Element ${eRef} is detached from the DOM.`,
+        };
+      }
+
+      // Scroll into view if needed, then fetch live DOM.getContentQuads (with DOM.getBoxModel fallback)
+      const outOfView = !isPointInViewport(targetEl.rect.cx, targetEl.rect.cy, snapshot.viewport);
+      if (outOfView) {
+        objId = (await scrollElementAncestorsIntoView(tabId, targetEl.backendNodeId)) ?? objId;
+        await sleep(90, opts?.signal);
+      }
+
+      const liveCenter = await getLiveElementCssCenter(tabId, targetEl.backendNodeId);
+      if (liveCenter) {
+        cssCx = liveCenter.cx;
+        cssCy = liveCenter.cy;
+      }
+
+      if (!isPointInViewport(cssCx, cssCy, snapshot.viewport)) {
+        objId = (await scrollElementAncestorsIntoView(tabId, targetEl.backendNodeId)) ?? objId;
+        await sleep(90, opts?.signal);
+        const retryCenter = await getLiveElementCssCenter(tabId, targetEl.backendNodeId);
+        if (retryCenter) {
+          cssCx = retryCenter.cx;
+          cssCy = retryCenter.cy;
+        }
+      }
+
+      dipPt = cssToViewportDip(cssCx, cssCy, zoom);
+
+      // Shadow-piercing occlusion check (never silently click underneath an unrelated blocker!)
+      const occ = await checkElementOccludedAtPoint(tabId, objId, dipPt.x, dipPt.y, zoom);
+      if (occ.occluded) {
+        return {
+          ok: false,
+          success: false,
+          ref: eRef,
+          targetLabel: targetEl.label,
+          coveredBy: occ.coveredBy ?? 'unknown overlay',
+          coords: { cx: dipPt.x, cy: dipPt.y },
+          zoom,
+          error: `Element ${eRef} is covered by ${occ.coveredBy ?? 'another element'}.`,
+        };
+      }
+    }
+  }
+
+  await sendOverlayHighlight(tabId, targetEl, 'click');
+  await dispatchTrustedClick(tabId, dipPt.x, dipPt.y, {
+    doubleClick: opts?.doubleClick,
+    button: opts?.button,
+  });
+
+  // Wait for DOM/network settle
+  const settleMs = Math.max(80, Math.min(2000, opts?.settleMs ?? 180));
+  await sleep(settleMs, opts?.signal);
+
+  const afterSig = await capturePageSignature(tabId, targetEl);
+  const eff = comparePageSignatures(beforeSig, afterSig);
+
+  return {
+    ok: true,
+    success: true,
+    ref: eRef,
+    targetLabel: targetEl.label,
+    coords: { cx: dipPt.x, cy: dipPt.y },
+    zoom,
+    effect: eff.effect,
+    effectDetail: eff.detail,
+  };
 }

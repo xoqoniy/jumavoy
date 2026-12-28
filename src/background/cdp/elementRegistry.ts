@@ -243,6 +243,7 @@ export class ElementRegistry {
   public toSpatialElement(entry: RegisteredElementEntry): SpatialElement {
     return {
       refId: entry.refId,
+      eRef: entry.refId > 0 ? `e${entry.refId}` : undefined,
       backendNodeId: entry.backendNodeId,
       frameId: entry.frameId,
       frameIndex: entry.frameIndex,

@@ -17,6 +17,67 @@
  * 'turbo'  -> Autonomous end-to-end execution; pauses only on CAPTCHA/2FA/login walls.
  * 'review' -> Autonomously navigates & fills forms, pausing before Submit/Send/Pay/Delete.
  */
+export type BrainBackendMode = 'antigravity-bridge' | 'direct-api';
+
+export interface BridgeConfig {
+  /** Which brain powers the extension: local Antigravity CLI bridge (default) or direct Gemini API key */
+  backend: BrainBackendMode;
+  /** Localhost bridge port (always bound to 127.0.0.1) */
+  port: number;
+  /** 256-bit shared secret token matching ~/.jumavoy/bridge-token.json */
+  token: string;
+  /** Preferred agy model slug (default 'gemini-helium-low') */
+  agyModel: string;
+  /** Preferred agy reasoning effort (default 'low') */
+  agyEffort: 'low' | 'medium' | 'high';
+  /** User-configured scam/blocked domains */
+  blockedDomains?: string[];
+}
+
+export type BridgeConnectionStatus = 'disconnected' | 'connecting' | 'connected' | 'error';
+
+export type RedWarningLevel = 1 | 2;
+
+export type RedWarningCategory =
+  | 'send_post_publish'
+  | 'delete_account_security'
+  | 'file_transfer'
+  | 'scam_site'
+  | 'excessive_pii'
+  | 'payment_money'
+  | 'uncertain_risk';
+
+export interface RedWarningPayload {
+  warningId: string;
+  level: RedWarningLevel;
+  category: RedWarningCategory;
+  title: string;
+  reason: string;
+  actionDescription: string;
+  domain: string;
+  amount?: string;
+  dataPreview: Array<{ label: string; value: string }>;
+  /** For level 2 (money/cards), user must type this exact domain to confirm */
+  requiredDomainInput?: string;
+  createdAt: number;
+  timeoutMs: number;
+}
+
+export interface RedWarningDecision {
+  warningId: string;
+  approved: boolean;
+  /** Must match requiredDomainInput (case-insensitive) for level 2 warnings */
+  typedDomain?: string;
+}
+
+export interface StepLimitPauseState {
+  pauseId: string;
+  stepsCompleted: number;
+  stepLimit: number;
+  conversationId?: string;
+  pausedAt: number;
+}
+
 export type ExecutionMode = 'turbo' | 'review';
 
 export type GeminiProviderMode = 'auto' | 'gemini-dev' | 'vertex-express' | 'custom';
@@ -160,20 +221,24 @@ export interface SpatialRect {
 export interface SpatialElement {
   /** Compact monotonic numeric reference ID used in wire format: [12] */
   refId: number;
+  /** Canonical string ref ID for mybrowser MCP tools (e.g. "e12") */
+  eRef?: string;
   /** CDP backendDOMNodeId used for exact DOM/Runtime targeting & delta matching */
   backendNodeId: number;
   /** Frame ID when element lives inside an iframe (undefined for top-level) */
   frameId?: string;
   /** Numeric frame index from all_frames bridge (0 = top-level, >0 = child/OOPIF frame) */
   frameIndex?: number;
-  /** Concise parent card/row context for disambiguating repeating buttons (e.g. "Module 3 · Not started") */
+  /** True if element lives inside an open Shadow DOM root */
+  inShadowDom?: boolean;
+  /** Concise parent card/row context for disambiguating repeating buttons (e.g. "Blue shirt") */
   parentContext?: string;
   /** Owning scrollable pane ID if inside an inner scroll container */
   scrollContainerId?: string;
   role: SpatialElementRole;
   /** Sanitized, truncated accessible name / label (<= 56 chars) */
   label: string;
-  /** Current value (redacted to "••••" for passwords / sensitive fields) */
+  /** Current value (redacted to "[hidden]" for passwords / cards / IBAN / ID fields) */
   value?: string;
   /** Active semantic & interaction flags */
   flags: SpatialElementFlag[];
@@ -183,8 +248,10 @@ export interface SpatialElement {
   rect: SpatialRect;
   /** Paint order from DOMSnapshot for occlusion pruning */
   paintOrder: number;
-  /** True if element is <input type="password"> or sensitive payment field */
+  /** True if element is password, card, CVV, IBAN, passport, or ID field */
   isSensitive?: boolean;
+  /** Specific private field kind when isSensitive is true */
+  sensitiveKind?: 'password' | 'card_number' | 'cvv' | 'iban' | 'national_id';
   /** True if heuristics flag this element as an irreversible CTA (Submit/Send/Pay/Delete) */
   isIrreversibleHint?: boolean;
 }
@@ -642,6 +709,8 @@ export type AgentTaskStatus =
   | 'idle'
   | 'running'
   | 'awaiting_review'
+  | 'awaiting_red_warning'
+  | 'awaiting_step_limit'
   | 'awaiting_handoff'
   | 'awaiting_budget'
   | 'rate_limited'
@@ -759,8 +828,17 @@ export interface SessionState {
   activeSiteArchetype?: SiteArchetype;
   tabGroupId: number | null;
   debuggerAttached: boolean;
+  /** Local Antigravity bridge connection status */
+  bridgeStatus?: BridgeConnectionStatus;
+  /** Active agy conversation_id for follow-up turns on the current task */
+  agyConversationId?: string | null;
+  /** Current step count within the active task (pauses at 25) */
+  stepCount?: number;
+  stepLimit?: number;
   messages: AgentMessage[];
   pendingReview: ReviewRequest | null;
+  pendingRedWarning?: RedWarningPayload | null;
+  pendingStepLimitPause?: StepLimitPauseState | null;
   pendingHandoff: HumanHandoffState | null;
   pendingBudgetPause?: BudgetPauseState | null;
   routineProgress?: RoutineProgressState | null;
@@ -784,14 +862,19 @@ export type ContentScriptMessage =
 
 export type PortMessageToBackground =
   | { type: 'GET_SESSION' }
-  | { type: 'START_TASK'; payload: { prompt: string; mode: ExecutionMode } }
+  | { type: 'START_TASK'; payload: { prompt: string; mode: ExecutionMode; isFollowUp?: boolean } }
   | { type: 'STOP_TASK' }
   | { type: 'SET_MODE'; payload: { mode: ExecutionMode } }
   | { type: 'SUBMIT_REVIEW_DECISION'; payload: ReviewResponse }
+  | { type: 'SUBMIT_RED_WARNING_DECISION'; payload: RedWarningDecision }
+  | { type: 'CONTINUE_STEP_LIMIT'; payload: { pauseId: string } }
+  | { type: 'STOP_STEP_LIMIT'; payload: { pauseId: string } }
   | { type: 'RESUME_HANDOFF'; payload: { handoffId: string } }
   | { type: 'CANCEL_HANDOFF'; payload: { handoffId: string } }
   | { type: 'CONTINUE_BUDGET'; payload: { pauseId: string; extraTokens?: number } }
   | { type: 'STOP_BUDGET'; payload: { pauseId: string } }
+  | { type: 'SAVE_BRIDGE_CONFIG'; payload: Partial<BridgeConfig> }
+  | { type: 'CONNECT_BRIDGE' }
   | { type: 'VERIFY_API_KEY'; payload: Omit<ApiKeyConfig, 'isVerified' | 'resolvedProvider' | 'verifiedAt'> }
   | { type: 'SAVE_PROFILE_VAULT'; payload: ProfileVault }
   | { type: 'SAVE_USER_PREFS'; payload: Partial<UserPreferences> }
@@ -806,6 +889,7 @@ export type PortMessageToSidePanel =
   | { type: 'MESSAGE_APPEND'; payload: AgentMessage }
   | { type: 'MESSAGE_UPDATE'; payload: { id: string; patch: Partial<AgentMessage> } }
   | { type: 'KEY_VERIFICATION_RESULT'; payload: KeyVerificationResult }
+  | { type: 'BRIDGE_CONFIG_SYNC'; payload: BridgeConfig }
   | { type: 'VOICE_TRANSCRIPTION_RESULT'; payload: VoiceSummaryResult }
   | { type: 'USER_PREFS_SYNC'; payload: UserPreferences }
   | { type: 'METRICS_UPDATE'; payload: TokenMetrics };

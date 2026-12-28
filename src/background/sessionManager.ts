@@ -26,6 +26,7 @@ export class SessionManager {
   private state: SessionState = createInitialSessionState('review');
   private userPrefs: UserPreferences = { ...DEFAULT_USER_PREFS };
   private ports = new Set<chrome.runtime.Port>();
+  private portDisconnectListeners = new Set<() => void>();
   private hydrated = false;
 
   async hydrate(): Promise<SessionState> {
@@ -69,10 +70,30 @@ export class SessionManager {
     return this.userPrefs;
   }
 
+  hasConnectedPorts(): boolean {
+    return this.ports.size > 0;
+  }
+
+  onPortDisconnect(callback: () => void): () => void {
+    this.portDisconnectListeners.add(callback);
+    return () => {
+      this.portDisconnectListeners.delete(callback);
+    };
+  }
+
   attachPort(port: chrome.runtime.Port): void {
     this.ports.add(port);
     port.onDisconnect.addListener(() => {
       this.ports.delete(port);
+      if (this.ports.size === 0) {
+        for (const cb of this.portDisconnectListeners) {
+          try {
+            cb();
+          } catch (err) {
+            logger.warn('Session', 'Port disconnect listener error', err);
+          }
+        }
+      }
     });
     this.postToPort(port, { type: 'SESSION_SYNC', payload: this.state });
     this.postToPort(port, { type: 'USER_PREFS_SYNC', payload: this.userPrefs });
@@ -189,6 +210,7 @@ export class SessionManager {
     fresh.activeTabDomain = this.state.activeTabDomain;
     fresh.activeTabTitle = this.state.activeTabTitle;
     fresh.debuggerAttached = this.state.debuggerAttached;
+    fresh.bridgeStatus = this.state.bridgeStatus ?? 'disconnected';
     fresh.metrics.sessionTokenBudgetCap = this.userPrefs.tokenBudgetCap;
     this.state = fresh;
     await this.persist();
