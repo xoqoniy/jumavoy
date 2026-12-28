@@ -73,6 +73,7 @@ function extractEventText(event: Record<string, unknown>): string | null {
 
 export class BridgeClient {
   private ws: WebSocket | null = null;
+  private connectedUrl: string | null = null;
   private status: BridgeConnectionStatus = 'disconnected';
   private activeTaskId: string | null = null;
   private activeAgentMessageId: string | null = null;
@@ -90,8 +91,8 @@ export class BridgeClient {
     return this.ws !== null && this.ws.readyState === WebSocket.OPEN;
   }
 
-  private async setStatus(next: BridgeConnectionStatus): Promise<void> {
-    if (this.status === next) return;
+  private async setStatus(next: BridgeConnectionStatus, forceBroadcast = false): Promise<void> {
+    if (this.status === next && !forceBroadcast) return;
     this.status = next;
     await sessionManager.patch({ bridgeStatus: next });
   }
@@ -144,12 +145,20 @@ export class BridgeClient {
   }
 
   async connect(configOverride?: Partial<BridgeConfig>): Promise<boolean> {
-    if (this.isConnected()) {
-      await this.setStatus('connected');
+    const saved = await loadBridgeConfig();
+    const cfg: BridgeConfig = { ...saved, ...configOverride };
+    const token = cfg.token.trim();
+    const port = Number.isFinite(cfg.port) && cfg.port > 0 ? cfg.port : DEFAULT_BRIDGE_PORT;
+    const targetUrl = token ? `ws://127.0.0.1:${port}/ws?token=${encodeURIComponent(token)}` : '';
+
+    if (this.isConnected() && this.connectedUrl === targetUrl) {
+      await this.setStatus('connected', true);
       return true;
     }
     if (this.connectPromise) {
-      return this.connectPromise;
+      const ok = await this.connectPromise;
+      await this.setStatus(ok ? 'connected' : this.status, true);
+      return ok;
     }
 
     this.connectPromise = this.openSocket(configOverride).finally(() => {
@@ -212,9 +221,10 @@ export class BridgeClient {
 
       ws.addEventListener('open', () => {
         clearTimeout(connectTimeout);
+        this.connectedUrl = wsUrl;
         this.reconnectAttempt = 0;
         this.startHeartbeat();
-        void this.setStatus('connected');
+        void this.setStatus('connected', true);
         logger.info('BridgeClient', `Connected to local bridge on 127.0.0.1:${port}`);
         finish(true);
       });
@@ -240,6 +250,7 @@ export class BridgeClient {
         clearTimeout(connectTimeout);
         if (this.ws === ws) {
           this.ws = null;
+          this.connectedUrl = null;
         }
         this.clearTimers();
         if (!this.intentionalClose) {
