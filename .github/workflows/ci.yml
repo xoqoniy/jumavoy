@@ -1,0 +1,52 @@
+name: CI & Release Artifact
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify-and-package:
+    name: Security Scan, Typecheck, Test & Build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run security and PII scan
+        run: node scripts/security-scan.mjs
+
+      - name: Typecheck TypeScript
+        run: npm run typecheck
+
+      - name: Run unit and integration tests
+        run: npm test
+
+      - name: Build Manifest V3 extension
+        run: npm run build
+
+      - name: Package jumavoy-extension.zip
+        run: |
+          cd dist
+          zip -r ../jumavoy-extension.zip .
+
+      - name: Upload extension artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: jumavoy-extension
+          path: jumavoy-extension.zip
+          retention-days: 14
