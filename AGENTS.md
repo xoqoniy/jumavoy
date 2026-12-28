@@ -1,95 +1,82 @@
-# Multi-Agent Engineering Team Specification — Jumavoy v2.0 (`AGENTS.md`)
+# Multi-Agent Engineering Team Specification: Jumavoy v2.1 (`AGENTS.md`)
 
-This document defines the **6-Agent Engineering System** responsible for upgrading **Jumavoy** (`d:\Jarvis`) with Deep Long-Context Page Comprehension, Cross-Origin Iframe & Inner-Container Scrolling, Voice-to-Task Transcription & Summarization, the Green/Yellow/Red Token Usage Bar, and Open-Source GitHub Security & Release.
+**Mission:** Fix repetitive multi-page task execution, as seen in the IBM module failure, so that a 10-page "click X at the end of each page" module with a quiz completes in **≤ 5 LLM calls** and **≤ 12k tokens**. Root causes R1–R10 and the fix design are in [PLAN.md](PLAN.md).
 
 ---
 
-## 1. Team Topology & Parallel Orchestration Flow
+## 1. Orchestration
 
 ```text
-                ┌──────────────────────────────────────────────┐
-                │            6. Engineering Manager            │
-                │ (Freezes src/shared/types.ts & Dispatches)   │
-                └──────┬──────────┬──────────┬──────────┬──────┘
-                       │          │          │          │
-        ┌──────────────▼─┐  ┌─────▼────────┐ │ ┌────────▼───────┐
-        │ 1. Deep-DOM &  │  │ 2. Token &   │ │ │ 4. Open-Source │
-        │ Scroll Engine  │  │ Voice Agent  │ │ │ Security/DevOps│
-        │ (cdp/content)  │  │ (agent/)     │ │ │ (OSS/CI/Docs)  │
-        └──────────────┬─┘  └─────┬────────┘ │ └────────┬───────┘
-                       │          │          ▼          │
-                       │          │  ┌───────────────┐  │
-                       │          │  │ 3. UI, Token  │  │
-                       │          │  │ Bar & Voice UX│  │
-                       │          │  │ (sidepanel/)  │  │
-                       │          │  └───────┬───────┘  │
-                       └──────────┴────┬─────┴──────────┘
-                                       ▼
-                ┌──────────────────────────────────────────────┐
-                │    5. QA, Long-Page & Security Auditor       │
-                │ (Vitest Suite, Benchmarks, Zero-Secret Scan) │
-                └──────────────────────┬───────────────────────┘
-                                       ▼
-                ┌──────────────────────────────────────────────┐
-                │            6. Engineering Manager            │
-                │  (Audits 8 Gates → Supervised GitHub Push)   │
-                └──────────────────────────────────────────────┘
+ 6. Manager ──► 5. QA builds IBM-style replica fixture + failing tests (test-first)
+                    │
+        ┌───────────┼──────────────────────┐
+        ▼           ▼                      ▼
+ 1. Perception   2. Agent Loop &        3. Side Panel UX
+    & Targeting     Token Discipline       (progress + budget cards)
+        └───────────┼──────────────────────┘
+                    ▼
+ 5. QA reruns metrics ──(fix tickets)──► 1 / 2 / 3
+                    ▼
+ 6. Manager: gates ► commit ► user live-retests on IBM module
 ```
 
----
-
-## 2. The 6 Agents — Ownership Boundaries & Contracts
-
-### Agent 1: Deep-DOM & Long-Context Engine Specialist (`perception_engine_agent`)
-- **File Ownership:** `src/background/cdp/*`, `src/content/*`
-- **Deliverables:**
-  1. **All-Frames & OOPIF Collector (`frameBridge.ts` + CDP `Target.setAutoAttach`):** Maps interactive elements, prose, and scrollable panes inside nested & cross-origin iframes to main viewport coordinates.
-  2. **Contextual Spatial Distiller (`spatialDistiller.ts`):**
-     - Parent card/row context (`ctx="Title · Status"`) bound to repeating buttons (`"Go to activity"`, `"Apply"`, `"Continue"`).
-     - `[PAGE_OUTLINE]` (global H1–H3 headings with offscreen `y` offsets + `SCROLL_PANES` map).
-     - `[VIEWPORT_TEXT]` (~180–220 tokens of visible prose/instructions currently on screen).
-     - Compact viewport-emitted `refId` numbering.
-  3. **Deterministic Navigation & Hybrid Action Executor (`actionExecutor.ts`):**
-     - `find_on_page(query)` and `scroll_to(ref_id | text | pane_id | position)` across inner scroll panes & iframes.
-     - Inner-container `scroll` measurement + `SCROLL_BOUNDARY_REACHED` feedback on `0px` movement.
-     - Viewport bounds + `elementFromPoint` occlusion check before click, with automatic in-frame DOM `.click()` fallback (fixing negative-coordinate misses).
-     - Viewport-offset-aware `read_section` with pagination.
-
-### Agent 2: Token Optimizer & Voice Intelligence Specialist (`voice_and_agent_loop_specialist`)
-- **File Ownership:** `src/background/agent/*`, `src/background/index.ts`, `src/background/sessionManager.ts`
-- **Deliverables:**
-  1. **`thinkingConfig` & Token Accounting (`geminiClient.ts`, `historyCompressor.ts`):** `thinkingBudget: 0` on routine `flash-lite` turns, `256` on `flash` planning/recovery turns; full `thoughtsTokenCount` tracking.
-  2. **Multimodal Voice Transcriber & Summarizer (`voiceTranscriber.ts`):** Processes `audio/webm;codecs=opus` (32 tok/sec on Gemini Flash-Lite) into structured `{ transcript, mainPoints, actionPrompt }`.
-  3. **Stagnation Circuit Breaker (`orchestrator.ts`, `toolDeclarations.ts`, `systemPrompt.ts`):** Wires `find_on_page` & `scroll_to` and blocks repeated `0px` dead scrolls after 2 attempts.
-
-### Agent 3: Editorial UI, Token Bar & Voice UX Engineer (`ui_ux_engineer`)
-- **File Ownership:** `src/sidepanel/*`, `public/mic-permission.html`, `src/mic-permission/*`, `vite.config.ts`
-- **Deliverables:**
-  1. **Color-Coded Token Usage Bar (`TokenUsageBar.tsx`):** Bottom progress bar shifting Natural Green `#2E7D5B` (`0–50%`), Warm Ochre Yellow `#C98A24` (`50–80%`), and Brick Red `#C23B3B` (`80–100%+`), with configurable budget cap in Settings.
-  2. **Voice-to-Task UI (`VoiceRecorderButton.tsx`, `VoiceSummaryCard.tsx`, `mic-permission.html`):** One-time MV3 tab mic-permission handshake, 5-bar SVG live audio meter, and Voice Summary Card (Main Points bullets + editable transcript + Run / Auto-Run). Zero emojis, zero purple gradients.
-
-### Agent 4: Open-Source Security, Licensing & GitHub DevOps Agent (`oss_security_devops_agent`)
-- **File Ownership:** `LICENSE`, `SECURITY.md`, `PRIVACY.md`, `CONTRIBUTING.md`, `README.md`, `.gitignore`, `.github/workflows/ci.yml`, `scripts/security-scan.mjs`
-- **Deliverables:** MIT `LICENSE`, security & CWS privacy disclosures, automated secret/PII scanner (`0` leaked keys/emails/phones), open-source `README.md`, and GitHub Actions CI + release `.zip` builder.
-
-### Agent 5: QA, Long-Page Stress & Security Auditor (`qa_benchmark_auditor`)
-- **File Ownership:** `tests/*`, `docs/04_qa_and_token_report.md`
-- **Deliverables:** Automated Vitest tests for card-context disambiguation, inner-container scrolling & `0px` circuit breaker, `find_on_page` / `scroll_to`, negative-coord click fallback, `thinkingConfig` budgets, Green/Yellow/Red token bar thresholds, voice JSON distillation, and repo-wide secret/PII scan.
-
-### Agent 6: Engineering Manager & Release Gatekeeper (`engineering_manager`)
-- **Deliverables:** Shared contract freeze, parallel agent orchestration, 8-Gate release verification, clean `git init`, and supervised `gh repo create` public release.
+Shared contract changes in `src/shared/types.ts` (registry entry, text-targeted action args, effect result, routine args/result, budget pause state) are made by the **Manager before** the parallel wave, so that no two agents edit the same file.
 
 ---
 
-## 3. Manager's v2.0 Release Gate Rubric
+## 2. Agents and ownership
 
-| Gate | Requirement | Target Threshold |
+### Agent 1: Perception & Targeting (`perception_engine_agent`)
+- **Owns:** `src/background/cdp/*`, `src/content/*`
+- **Fixes:** R1, R2, R3, R4, R5
+- **Deliverables:**
+  1. `elementRegistry.ts`: per-task persistent registry of every element shown to the model (snapshot, `find_on_page`, `read_section`). Live re-location by backendNodeId or frame locator, with text fallback.
+  2. Text-targeted `click` / `fill` (`{ text, nth?, near_ref? }`) resolved at execution time.
+  3. Unicode-normalized matching (curly quotes, dashes, NBSP, case).
+  4. Visibility-ranked `find_on_page` that labels each match `visible | hidden | disabled | offscreen`, filters non-actionable matches by default, puts the best match near the active section first, and auto-registers refs.
+  5. Trusted iframe clicks: scroll inside the frame, read the live rect, map it to top-level coordinates, and use CDP `Input.dispatchMouseEvent`. Synthetic `.click()` is a last resort and is always reported.
+  6. `effectVerifier.ts`: page signature before and after each action (URL, active heading, pane scroll height, target hash, mutation count, focus), returning `navigated | content_changed | no_change`.
+
+### Agent 2: Agent Loop & Token Discipline (`voice_and_agent_loop_specialist`)
+- **Owns:** `src/background/agent/*`, `src/background/index.ts`, `src/background/sessionManager.ts`
+- **Fixes:** R6, R7, R8, R9, R10
+- **Deliverables:**
+  1. `routineExecutor.ts` plus a `run_routine` tool: a local loop with stop conditions `target_absent | no_effect_twice | quiz_detected | url_outside_scope | max_iterations | budget_reached`, streaming per-iteration progress.
+  2. Loop and progress guards: fingerprint `tool + args + page signature`. Repeat 2 adds a note, repeat 3 escalates to Flash, repeat 4 pauses. Pause after 4 turns with no progress.
+  3. Flash resolution fix in `keyVerifier.ts`: the Flash slot is never a Lite model. Escalate on turn 1, on failure or no-effect, on loop repeat 3, and when a quiz is detected.
+  4. Budget enforcement: pause at 100% of the cap with a Continue/Stop request, plus an optional per-task ceiling.
+  5. Overhead reduction: merge and shorten tool declarations, keep the system prompt at about 300 tokens or less, and target **≤ 1.6k real tokens per turn** from `usageMetadata`.
+
+### Agent 3: Side Panel UX (`ui_ux_engineer`)
+- **Owns:** `src/sidepanel/*`
+- **Deliverables:**
+  1. Routine progress card: "Routine: page 4 completed", iteration list, the stop reason, and Stop.
+  2. Budget pause card: **Continue (+25k)** / **Stop**.
+  3. Per-task token total and LLM call count in the completion summary.
+  4. A "No Flash model available on this key" notice in Settings when the Flash slot is empty.
+- **Design rules:** natural RGB palette, 1.5px stroke SVG icons, zero emojis, zero purple.
+
+### Agent 5: QA & Replica Benchmark (`qa_benchmark_auditor`)
+- **Owns:** `tests/*`, `docs/04_qa_and_token_report.md`
+- **Deliverables:**
+  1. **Test-first** IBM-style replica fixture: an inner scroll pane, a cross-origin iframe, 10 lesson pages with 5 duplicate "I’ve checked it out!" buttons (hidden or done), curly apostrophes, `isTrusted`-guarded click handlers, and 1 quiz page.
+  2. Failing tests for R1–R10 before implementation, all passing after.
+  3. A metrics report against the PLAN.md section 4 table, with measured LLM calls, tokens, pages completed, stale-ref failures, and no-effect clicks.
+
+### Agent 6: Engineering Manager (`engineering_manager`)
+- Freezes the shared contracts, dispatches the wave, triages QA tickets (max 3 cycles), checks the gates, commits, and asks the user for a live retest on the IBM module.
+
+---
+
+## 3. v2.1 release gates (all must pass)
+
+| Gate | Requirement | Threshold |
 | :--- | :--- | :--- |
-| **G1. Build & MV3 Integrity** | Clean TS + Vite build (`dist/`), valid MV3 manifest, `mic-permission.html` bundled, zero remote code | `0` build/lint errors |
-| **G2. Long-Page & SPA Mastery** | Inner scroll containers, cross-origin frame bridge, `[PAGE_OUTLINE]`, `find_on_page`, `scroll_to`, `0px` breaker | `100%` pass |
-| **G3. Context & Click Precision** | Parent card context (`ctx="..."`), `[VIEWPORT_TEXT]`, scroll-aware `read_section`, zero negative-coord misses | `100%` pass |
-| **G4. Real Token Efficiency** | Bounded `thinkingBudget` (`0` Lite / `256` Flash) keeps real Gemini turn usage lean | `≤ 1,800` avg real tok/turn |
-| **G5. Color-Coded Token Bar** | Bottom progress bar shifts Green (`0–50%`), Yellow (`50–80%`), Red (`>80%`) accurately | Verified across all 3 zones |
-| **G6. Voice-to-Task Pipeline** | MV3 mic permission handshake + Gemini Audio transcription + Main-Point bullet summary | Verified end-to-end |
-| **G7. Dual-Mode & Safety** | `Turbo` vs `Review` gates, CAPTCHA/2FA handoff, prompt-injection stripping, zero emojis/purple UI | `100%` pass |
-| **G8. Open-Source & Security** | MIT `LICENSE`, `SECURITY.md`, `PRIVACY.md`, `README.md`, CI workflow, `0` secrets/PII in repo | `0` leaks in `security-scan` |
+| **G1. Build integrity** | `tsc`, `vite build`, all existing 39 tests, and `security-scan` | `0` errors, `0` regressions |
+| **G2. Ref durability** | Any ref shown in the last 3 turns is actionable | `0` element-not-found |
+| **G3. Correct target** | Hidden or done duplicates are never clicked | `100%` on the fixture |
+| **G4. Real clicks** | iframe clicks are trusted; no-effect clicks are labeled `no_change` | `0` silent no-ops |
+| **G5. Routine efficiency** | 10 pages + 1 quiz on the fixture | `≤ 5` LLM calls, `≤ 12k` tokens |
+| **G6. Loop safety** | Identical action repeats before intervention | `≤ 2` |
+| **G7. Model routing** | Flash used on turn 1, recovery, and quiz turns | `0` wrong-model turns |
+| **G8. Budget** | Pause at 100% of the cap; real tokens per turn | Pause enforced; `≤ 1.6k` avg |

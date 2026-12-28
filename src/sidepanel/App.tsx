@@ -5,6 +5,8 @@ import { TopBar } from './components/TopBar';
 import { TimelineView } from './components/TimelineView';
 import { ReviewApprovalCard } from './components/ReviewApprovalCard';
 import { HandoffBanner } from './components/HandoffBanner';
+import { RoutineProgressCard } from './components/RoutineProgressCard';
+import { BudgetPauseCard } from './components/BudgetPauseCard';
 import { ComposerFooter } from './components/ComposerFooter';
 import { ProfileVaultDrawer } from './components/ProfileVaultDrawer';
 import { SettingsDrawer } from './components/SettingsDrawer';
@@ -25,6 +27,8 @@ export function App() {
     updateMode,
     startTask,
     stopTask,
+    continueBudget,
+    stopBudget,
     resetTokenCounter,
     transcribeVoice,
     isTranscribingVoice,
@@ -78,6 +82,21 @@ export function App() {
         status={session.status}
         onQuickPrompt={startTask}
       >
+        {session.routineProgress && (
+          <RoutineProgressCard
+            progress={session.routineProgress}
+            onStop={stopTask}
+          />
+        )}
+
+        {session.status === 'awaiting_budget' && session.pendingBudgetPause && (
+          <BudgetPauseCard
+            pause={session.pendingBudgetPause}
+            onContinue={continueBudget}
+            onStop={stopBudget}
+          />
+        )}
+
         {session.status === 'awaiting_review' && session.pendingReview && (
           <ReviewApprovalCard
             review={session.pendingReview}

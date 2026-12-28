@@ -10,7 +10,13 @@ import {
   Pause,
   X,
 } from 'lucide-react';
-import type { AgentMessage, AgentTaskStatus, TimelineStepItem } from '../../shared/types';
+import type {
+  AgentMessage,
+  AgentTaskStatus,
+  TaskCompletionSummary,
+  TimelineStepItem,
+} from '../../shared/types';
+import { formatTokenCount } from './TokenUsageBar';
 
 interface TimelineViewProps {
   messages: AgentMessage[];
@@ -166,8 +172,11 @@ function MessageCard({ message }: { message: AgentMessage }) {
             : 'bg-surface-muted border-border-hairline text-ink-secondary';
 
     return (
-      <div className={`rounded-md border px-3 py-2 text-[12px] leading-[1.45] ${toneClass}`}>
-        {message.text}
+      <div className={`rounded-md border px-3 py-2 text-[12px] leading-[1.45] space-y-1.5 ${toneClass}`}>
+        <p className="whitespace-pre-wrap">{message.text}</p>
+        {message.taskSummary && (
+          <TaskSummaryPill summary={message.taskSummary} />
+        )}
       </div>
     );
   }
@@ -218,6 +227,34 @@ function MessageCard({ message }: { message: AgentMessage }) {
           ))}
         </div>
       )}
+
+      {message.taskSummary && (
+        <div className="border-t border-border-hairline px-3 py-1.5 bg-surface-muted/70">
+          <TaskSummaryPill summary={message.taskSummary} />
+        </div>
+      )}
+    </div>
+  );
+}
+
+function TaskSummaryPill({ summary }: { summary: TaskCompletionSummary }) {
+  const callsLabel =
+    summary.taskLlmCalls === 1 ? '1 LLM call' : `${summary.taskLlmCalls} LLM calls`;
+  const routinePages = summary.routinePagesCompleted ?? 0;
+  const routineLabel =
+    routinePages > 0
+      ? ` · ${routinePages} ${routinePages === 1 ? 'page' : 'pages'} via routine`
+      : '';
+
+  return (
+    <div
+      data-testid="task-summary-pill"
+      className="inline-flex items-center flex-wrap gap-1 font-mono text-[10.5px] text-ink-secondary tabular-nums bg-surface-elevated border border-border-hairline rounded-sm px-2 py-0.5"
+    >
+      <span className="text-ink-primary font-medium">
+        Task total: {formatTokenCount(summary.taskTotalTokens)} tok
+      </span>
+      <span>· {callsLabel}{routineLabel}</span>
     </div>
   );
 }

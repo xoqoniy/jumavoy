@@ -7,9 +7,9 @@ import type {
 } from '../../shared/types';
 import {
   DEFAULT_FLASH_LITE_MODEL,
-  DEFAULT_FLASH_MODEL,
   FLASH_LITE_MODEL_CANDIDATES,
   FLASH_MODEL_CANDIDATES,
+  isFlashLiteModel,
 } from '../../shared/constants';
 import { extractHttpStatus } from './ratePacer';
 
@@ -20,7 +20,7 @@ export type VerifyKeyInput = Omit<
 
 export interface ProbeModelsOutcome {
   flashLiteModel: GeminiModelId;
-  flashModel: GeminiModelId;
+  flashModel?: GeminiModelId;
 }
 
 export type ProbeFn = (
@@ -130,35 +130,37 @@ async function defaultProbe(
     throw lastError ?? new Error('No supported Gemini Flash model is available for this API key.');
   }
 
-  // Pick a companion Flash model for planning/vision turns (preferring a non-lite Flash if available)
-  let workingFlash = workingPrimary;
-  for (const candidate of flashCandidates) {
-    if (candidate === workingPrimary) {
-      workingFlash = candidate;
-      break;
-    }
-    try {
-      await client.models.generateContent({
-        model: candidate,
-        contents: 'ping',
-        config: {
-          maxOutputTokens: 1,
-          temperature: 0,
-        },
-      });
-      workingFlash = candidate;
-      break;
-    } catch (err) {
-      if (isModelUnavailableError(err)) {
-        continue;
-      }
-      // On 429 for Flash, still accept it if it authenticated, otherwise fall back to workingPrimary
-      const rawMsg = err instanceof Error ? err.message : String(err ?? '');
-      const status = extractHttpStatus(err, rawMsg);
-      if (status === 429 || /RESOURCE_EXHAUSTED|429/i.test(rawMsg)) {
+  // Pick a companion non-Lite Flash model for planning, recovery, vision, and quizzes.
+  // Never assign a Lite model to the Flash slot; leave undefined if no non-Lite Flash model works.
+  let workingFlash: GeminiModelId | undefined = !isFlashLiteModel(workingPrimary)
+    ? workingPrimary
+    : undefined;
+  if (!workingFlash) {
+    for (const candidate of flashCandidates) {
+      if (isFlashLiteModel(candidate)) continue;
+      try {
+        await client.models.generateContent({
+          model: candidate,
+          contents: 'ping',
+          config: {
+            maxOutputTokens: 1,
+            temperature: 0,
+          },
+        });
         workingFlash = candidate;
+        break;
+      } catch (err) {
+        if (isModelUnavailableError(err)) {
+          continue;
+        }
+        // On 429 for Flash, still accept it if it authenticated; otherwise leave Flash undefined
+        const rawMsg = err instanceof Error ? err.message : String(err ?? '');
+        const status = extractHttpStatus(err, rawMsg);
+        if (status === 429 || /RESOURCE_EXHAUSTED|429/i.test(rawMsg)) {
+          workingFlash = candidate;
+        }
+        break;
       }
-      break;
     }
   }
 
@@ -266,13 +268,18 @@ async function runSingleProbe(
   try {
     const probed = await probeFn(apiKey, provider, customBaseUrl);
     const resolvedFlashLiteModel = probed?.flashLiteModel ?? DEFAULT_FLASH_LITE_MODEL;
-    const resolvedFlashModel = probed?.flashModel ?? DEFAULT_FLASH_MODEL;
+    const rawFlash = probed?.flashModel;
+    const resolvedFlashModel =
+      rawFlash && !isFlashLiteModel(rawFlash) ? rawFlash : undefined;
+    const modelSummary = resolvedFlashModel
+      ? `${resolvedFlashLiteModel} + ${resolvedFlashModel}`
+      : `${resolvedFlashLiteModel}`;
     return {
       valid: true,
       resolvedProvider: provider,
       resolvedFlashLiteModel,
       resolvedFlashModel,
-      message: `Connected · ${providerLabel} (${resolvedFlashLiteModel})`,
+      message: `Connected · ${providerLabel} (${modelSummary})`,
     };
   } catch (err) {
     const rawMsg = err instanceof Error ? err.message : String(err ?? '');
@@ -284,7 +291,7 @@ async function runSingleProbe(
         valid: true,
         resolvedProvider: provider,
         resolvedFlashLiteModel: DEFAULT_FLASH_LITE_MODEL,
-        resolvedFlashModel: DEFAULT_FLASH_MODEL,
+        resolvedFlashModel: undefined,
         rateLimited: true,
         message: `Key verified (${providerLabel}). Free-Tier quota is temporarily full — Jumavoy will pace requests automatically.`,
         errorCode: '429',

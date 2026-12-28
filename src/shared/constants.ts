@@ -98,11 +98,12 @@ export const FLASH_MODEL_CANDIDATES: readonly string[] = [
   'gemini-3-flash-preview',
   'gemini-3-flash',
   'gemini-3.5-flash',
-  'gemini-3.1-flash-lite-preview',
-  'gemini-3.1-flash-lite',
   'gemini-2.5-flash',
   'gemini-flash-latest',
 ];
+
+export const BUDGET_EXTENSION_STEP = 25_000;
+export const DEFAULT_MAX_ROUTINE_ITERATIONS = 30;
 
 export const FLASH_LITE_RATE_TIER: RateLimitTier = {
   safeRpm: 12,
@@ -238,6 +239,8 @@ export function createInitialSessionState(mode: ExecutionMode = 'review'): Sessi
     messages: [],
     pendingReview: null,
     pendingHandoff: null,
+    pendingBudgetPause: null,
+    routineProgress: null,
     metrics: createInitialMetrics(),
   };
 }

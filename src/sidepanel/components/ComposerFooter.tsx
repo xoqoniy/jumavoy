@@ -56,10 +56,12 @@ export function ComposerFooter({
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   const isBusy = status === 'running' || status === 'rate_limited';
+  const isAwaitingBudget = status === 'awaiting_budget';
+  const isInputDisabled = isBusy || isAwaitingBudget;
 
   const submit = () => {
     const trimmed = text.trim();
-    if (!trimmed || isBusy) return;
+    if (!trimmed || isInputDisabled) return;
     onSend(trimmed);
     setText('');
   };
@@ -72,7 +74,7 @@ export function ComposerFooter({
   };
 
   const handleRunVoiceTask = (prompt: string) => {
-    if (isBusy) return;
+    if (isInputDisabled) return;
     onSend(prompt);
     onClearVoiceSummary();
   };
@@ -91,7 +93,7 @@ export function ComposerFooter({
         <VoiceSummaryCard
           result={voiceSummary}
           autoDispatched={voiceAutoDispatched}
-          disabled={isBusy}
+          disabled={isInputDisabled}
           onRunTask={handleRunVoiceTask}
           onEditInPrompt={handleEditVoiceInPrompt}
           onDiscard={onClearVoiceSummary}
@@ -161,14 +163,18 @@ export function ComposerFooter({
           value={text}
           onChange={(e) => setText(e.target.value)}
           onKeyDown={handleKeyDown}
-          disabled={isBusy}
-          placeholder="Describe a task or tap Mic to speak..."
+          disabled={isInputDisabled}
+          placeholder={
+            isAwaitingBudget
+              ? 'Budget cap reached — choose Continue or Stop above...'
+              : 'Describe a task or tap Mic to speak...'
+          }
           className="flex-1 resize-none text-[12.5px] leading-[1.4] bg-canvas text-ink-primary placeholder:text-ink-tertiary border border-border-hairline focus:border-border-strong focus:outline-none rounded-md px-2.5 py-2 disabled:opacity-60"
         />
 
         {!isBusy && (
           <VoiceRecorderButton
-            disabled={isBusy}
+            disabled={isInputDisabled}
             isTranscribing={isTranscribingVoice}
             onRecordingComplete={onTranscribeVoice}
             onLiveStateChange={setLiveVoice}
@@ -189,7 +195,9 @@ export function ComposerFooter({
           <button
             type="button"
             onClick={submit}
-            disabled={text.trim().length === 0 || liveVoice.isRecording}
+            disabled={
+              isInputDisabled || text.trim().length === 0 || liveVoice.isRecording
+            }
             aria-label="Send prompt"
             className="h-[54px] w-11 rounded-md bg-accent-primary hover:bg-accent-hover disabled:opacity-40 text-ink-onAccent flex items-center justify-center shrink-0 transition-colors"
           >

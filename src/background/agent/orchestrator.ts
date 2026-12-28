@@ -1,5 +1,7 @@
 import type {
+  ActionEffectKind,
   AgentMessage,
+  BudgetPauseState,
   CompleteTaskArgs,
   CompressedHistoryEntry,
   ExecutionMode,
@@ -11,16 +13,22 @@ import type {
   MacroBatchArgs,
   ManageTabsArgs,
   MicroCropResult,
+  PageSignature,
   ReadSectionArgs,
   RequestUserReviewArgs,
   ReviewRequest,
   ReviewResponse,
+  RoutineProgressState,
+  RunRoutineArgs,
   ScrollToArgs,
   ScrollToResult,
   SpatialSnapshot,
+  TaskCompletionSummary,
   TimelineStepItem,
 } from '../../shared/types';
 import {
+  BUDGET_EXTENSION_STEP,
+  DEFAULT_USER_PREFS,
   MAX_AGENT_TURNS_PER_TASK,
   createInitialMetrics,
   isRestrictedUrl,
@@ -36,12 +44,15 @@ import { captureSpatialSnapshot } from '../cdp/spatialDistiller';
 import { computeSpatialDelta } from '../cdp/deltaDiffer';
 import { detectHumanBarrierLive, extractDomain } from '../cdp/captchaDetector';
 import { captureMicroCrop } from '../cdp/microCrop';
+import { ElementRegistry } from '../cdp/elementRegistry';
+import { capturePageSignature } from '../cdp/effectVerifier';
 import {
   clearOverlay,
   executeMacroBatch,
   findOnPage,
   readPageSection,
   scrollToTarget,
+  type ExecuteMacroOptions,
 } from '../cdp/actionExecutor';
 import { tabGroupManager } from '../tabGroupManager';
 import { sessionManager } from '../sessionManager';
@@ -50,6 +61,8 @@ import { selectModelForTurn } from './modelRouter';
 import { assembleTurnContext } from './historyCompressor';
 import { invokeGeminiTurn } from './geminiClient';
 import { sanitizeUntrustedPageContent } from './safetyGate';
+import { LoopGuard } from './loopGuard';
+import { runLocalRoutine } from './routineExecutor';
 
 export interface ScrollStagnationState {
   consecutiveZeroScrolls: number;
@@ -95,6 +108,69 @@ export function evaluateScrollStagnation(
   };
 }
 
+export function shouldPauseForBudget(
+  sessionTotalTokens: number,
+  budgetCap: number,
+  taskTokens?: number,
+  taskCapRatio?: number
+): { shouldPause: boolean; reason?: 'session_cap' | 'task_cap'; percentUsed: number } {
+  const safeCap = Math.max(1, budgetCap);
+  const percentUsed = Math.round((Math.max(0, sessionTotalTokens) / safeCap) * 100);
+
+  if (sessionTotalTokens >= safeCap) {
+    return {
+      shouldPause: true,
+      reason: 'session_cap',
+      percentUsed,
+    };
+  }
+
+  if (
+    typeof taskTokens === 'number' &&
+    typeof taskCapRatio === 'number' &&
+    taskCapRatio > 0 &&
+    taskTokens >= safeCap * taskCapRatio
+  ) {
+    return {
+      shouldPause: true,
+      reason: 'task_cap',
+      percentUsed,
+    };
+  }
+
+  return {
+    shouldPause: false,
+    percentUsed,
+  };
+}
+
+function detectQuizFromSnapshot(snapshot: SpatialSnapshot): boolean {
+  const headingText = (snapshot.outline ?? []).map((h) => h.text).join(' ');
+  const combined = `${snapshot.title} ${headingText} ${snapshot.viewportText ?? ''}`;
+  if (/\b(quiz|knowledge check|graded assessment|check your understanding|submit quiz)\b/i.test(combined)) {
+    return true;
+  }
+  const radioCount = snapshot.elements.filter((e) => e.role === 'radio').length;
+  const hasSubmit = snapshot.elements.some(
+    (e) => e.role === 'btn' && /\b(submit|check answer|grade)\b/i.test(e.label)
+  );
+  return radioCount >= 2 && hasSubmit;
+}
+
+function fallbackSignatureFromSnapshot(snapshot: SpatialSnapshot): PageSignature {
+  const topHeading = snapshot.outline?.[0]?.text ?? snapshot.title ?? '';
+  const primaryPane = snapshot.scrollContainers?.[0];
+  return {
+    url: snapshot.url,
+    activeHeading: topHeading,
+    scrollHeight: primaryPane?.scrollHeight ?? snapshot.viewport.contentHeight,
+    scrollTop: primaryPane?.scrollTop ?? snapshot.viewport.scrollY,
+    targetStateHash: `${snapshot.elements.length}:${snapshot.snapshotId}`,
+    mutationCount: 0,
+    activeElementTag: 'BODY',
+  };
+}
+
 interface ActiveTaskContext {
   taskId: string;
   userPrompt: string;
@@ -106,6 +182,13 @@ interface ActiveTaskContext {
   pendingToolNote: string | null;
   previousTurnFailed: boolean;
   scrollStagnation: ScrollStagnationState;
+  elementRegistry: ElementRegistry;
+  loopGuard: LoopGuard;
+  lastLoopRepeatCount: number;
+  isQuizTurn: boolean;
+  taskTotalTokens: number;
+  taskLlmCalls: number;
+  routinePagesCompleted: number;
   exhaustedModels: Set<GeminiModelId>;
   abortController: AbortController;
 }
@@ -204,6 +287,13 @@ export class AgentOrchestrator {
       pendingToolNote: null,
       previousTurnFailed: false,
       scrollStagnation: { consecutiveZeroScrolls: 0, lastZeroScrollDirection: null },
+      elementRegistry: new ElementRegistry(),
+      loopGuard: new LoopGuard(),
+      lastLoopRepeatCount: 0,
+      isQuizTurn: false,
+      taskTotalTokens: 0,
+      taskLlmCalls: 0,
+      routinePagesCompleted: 0,
       exhaustedModels: new Set<GeminiModelId>(),
       abortController: new AbortController(),
     };
@@ -216,6 +306,8 @@ export class AgentOrchestrator {
       activeTabTitle: title,
       pendingReview: null,
       pendingHandoff: null,
+      pendingBudgetPause: null,
+      routineProgress: null,
       lastError: undefined,
       metrics,
     });
@@ -239,6 +331,8 @@ export class AgentOrchestrator {
       debuggerAttached: false,
       pendingReview: null,
       pendingHandoff: null,
+      pendingBudgetPause: null,
+      routineProgress: null,
     });
     await sessionManager.appendMessage(
       makeMessage('system', customNotice ?? 'Automation stopped and debugger detached.', 'neutral')
@@ -356,6 +450,39 @@ export class AgentOrchestrator {
     await this.stopTask('Task canceled during human verification handoff.');
   }
 
+  async continueAfterBudget(
+    pauseId: string,
+    extraTokens = BUDGET_EXTENSION_STEP
+  ): Promise<void> {
+    const task = this.activeTask;
+    const state = sessionManager.getState();
+    const pending = state.pendingBudgetPause;
+    if (!task || !pending || pending.pauseId !== pauseId) return;
+
+    const extension = Math.max(1_000, Math.round(extraTokens));
+    const newCap = Math.max(pending.budgetCap, state.metrics.sessionTotalTokens) + extension;
+
+    await sessionManager.saveUserPrefs({ tokenBudgetCap: newCap });
+    await sessionManager.patch({
+      status: 'running',
+      pendingBudgetPause: null,
+    });
+    await sessionManager.appendMessage(
+      makeMessage(
+        'system',
+        `Extended token budget by +${extension.toLocaleString()} tokens (cap: ${newCap.toLocaleString()}). Resuming task.`,
+        'success'
+      )
+    );
+    void this.runLoop();
+  }
+
+  async stopAfterBudget(pauseId: string): Promise<void> {
+    const state = sessionManager.getState();
+    if (state.pendingBudgetPause?.pauseId !== pauseId) return;
+    await this.stopTask('Task stopped at token budget cap.');
+  }
+
   private async runLoop(): Promise<void> {
     if (this.loopRunning) return;
     this.loopRunning = true;
@@ -374,7 +501,33 @@ export class AgentOrchestrator {
 
         const apiConfig = await loadApiKeyConfig();
         const profile = await loadProfileVault();
+        const userPrefsPre = await loadUserPreferences();
         const mode = sessionManager.getState().mode;
+
+        // Hard token budget enforcement before each LLM turn (R8)
+        const liveMetrics = sessionManager.getState().metrics;
+        const activeBudgetCap =
+          liveMetrics.sessionTokenBudgetCap ??
+          userPrefsPre.tokenBudgetCap ??
+          DEFAULT_USER_PREFS.tokenBudgetCap;
+        const budgetCheck = shouldPauseForBudget(liveMetrics.sessionTotalTokens, activeBudgetCap);
+        if (budgetCheck.shouldPause) {
+          const pauseState: BudgetPauseState = {
+            pauseId: `budget-${Date.now()}`,
+            sessionTotalTokens: liveMetrics.sessionTotalTokens,
+            budgetCap: activeBudgetCap,
+            percentUsed: budgetCheck.percentUsed,
+            extensionAmount: BUDGET_EXTENSION_STEP,
+            reason: budgetCheck.reason ?? 'session_cap',
+            pausedAt: Date.now(),
+          };
+          await sessionManager.patch({
+            status: 'awaiting_budget',
+            pendingBudgetPause: pauseState,
+          });
+          this.loopRunning = false;
+          return;
+        }
 
         // Handle restricted starting tab if prompt contains a URL to open
         const currentTab = await chrome.tabs.get(task.tabId).catch(() => null);
@@ -422,6 +575,13 @@ export class AgentOrchestrator {
 
         // 1. PERCEIVE: Spatial-DOM + Delta Diff
         const freshSnapshot = await captureSpatialSnapshot(task.tabId, task.lastSnapshot);
+        task.elementRegistry.registerFromSnapshot(freshSnapshot.elements, task.turnIndex);
+        if (freshSnapshot.siteProfile?.archetype) {
+          await sessionManager.patch({
+            activeSiteArchetype: freshSnapshot.siteProfile.archetype,
+          });
+        }
+        task.isQuizTurn = task.isQuizTurn || detectQuizFromSnapshot(freshSnapshot);
 
         // 2. HUMAN BARRIER CHECK (CAPTCHA / 2FA / Login wall) — applies in BOTH Turbo and Review modes
         const handoff = await detectHumanBarrierLive(task.tabId, freshSnapshot);
@@ -472,12 +632,14 @@ export class AgentOrchestrator {
             : 0,
         });
 
-        // 4. SELECT MODEL (Flash-Lite default / Flash for turn 0, vision, or recovery)
+        // 4. SELECT MODEL (Flash-Lite default / Flash for turn 0, vision, recovery, repeat 3+, or quiz)
         const model = selectModelForTurn({
           preference: apiConfig.modelPreference,
           turnIndex: task.turnIndex,
           hasVisionCrop: Boolean(task.pendingMicroCrop?.success),
           previousTurnFailed: task.previousTurnFailed,
+          loopRepeatCount: task.lastLoopRepeatCount,
+          isQuizTurn: task.isQuizTurn,
           exhaustedModels: task.exhaustedModels,
           flashLiteModel: apiConfig.resolvedFlashLiteModel,
           flashModel: apiConfig.resolvedFlashModel,
@@ -509,11 +671,14 @@ export class AgentOrchestrator {
         task.pendingMicroCrop = null;
         task.pendingToolNote = null;
         task.previousTurnFailed = false;
+        task.isQuizTurn = false;
 
         // Update live telemetry (includes thoughtsTokens in total turn tokens)
         const prevMetrics = sessionManager.getState().metrics;
         const userPrefs = await loadUserPreferences();
         const turnTotal = turnResponse.totalTokens;
+        task.taskTotalTokens += turnTotal;
+        task.taskLlmCalls += 1;
         await sessionManager.patch({
           status: 'running',
           metrics: {
@@ -539,8 +704,65 @@ export class AgentOrchestrator {
         }
 
         // Process the primary tool call for this turn
-        const call = turnResponse.toolCalls[0];
+        const rawCall = turnResponse.toolCalls[0];
+        let call = rawCall;
+        if (rawCall.name === 'inspect_page') {
+          const op = String(rawCall.args?.op ?? 'find');
+          const mappedArgs: Record<string, unknown> = { ...rawCall.args };
+          if (op === 'scroll' && !mappedArgs.text && typeof mappedArgs.query === 'string') {
+            mappedArgs.text = mappedArgs.query;
+          }
+          if (op === 'crop' && !mappedArgs.reason) {
+            mappedArgs.reason = String(mappedArgs.query ?? 'Inspect visual region');
+          }
+          const mappedName =
+            op === 'scroll'
+              ? 'scroll_to'
+              : op === 'read'
+                ? 'read_section'
+                : op === 'crop'
+                  ? 'inspect_region_crop'
+                  : 'find_on_page';
+          call = { name: mappedName, args: mappedArgs };
+        }
         task.turnIndex++;
+
+        // Loop & Progress Guard (R6) for non-terminal page actions
+        let loopGuardNote: string | undefined;
+        if (
+          call.name === 'find_on_page' ||
+          call.name === 'scroll_to' ||
+          call.name === 'execute_macro' ||
+          call.name === 'read_section'
+        ) {
+          const preSig = await capturePageSignature(task.tabId).catch(() =>
+            fallbackSignatureFromSnapshot(freshSnapshot)
+          );
+          const guardDecision = task.loopGuard.recordTurn({
+            tool: call.name,
+            args: call.args,
+            signature: preSig,
+          });
+          task.lastLoopRepeatCount = guardDecision.repeatCount;
+
+          if (guardDecision.action === 'pause') {
+            await this.finishTask(
+              'completed',
+              guardDecision.note ??
+                'Paused automation because actions repeated without making page progress.',
+              'caution'
+            );
+            return;
+          }
+          if (guardDecision.action === 'escalate_flash') {
+            task.previousTurnFailed = true;
+            loopGuardNote = guardDecision.note;
+          } else if (guardDecision.action === 'inject_note') {
+            loopGuardNote = guardDecision.note;
+          }
+        } else {
+          task.lastLoopRepeatCount = 0;
+        }
 
         if (call.name === 'complete_task') {
           const args = call.args as unknown as CompleteTaskArgs;
@@ -583,7 +805,9 @@ export class AgentOrchestrator {
           const args = call.args as unknown as ReadSectionArgs;
           const text = await readPageSection(task.tabId, args, freshSnapshot);
           const safe = sanitizeUntrustedPageContent(text);
-          task.pendingToolNote = safe.sanitized;
+          task.pendingToolNote = loopGuardNote
+            ? `${safe.sanitized}\n${loopGuardNote}`
+            : safe.sanitized;
           task.history.push({
             turn: task.turnIndex,
             url: freshSnapshot.url,
@@ -682,6 +906,15 @@ export class AgentOrchestrator {
         if (call.name === 'find_on_page') {
           const args = call.args as unknown as FindOnPageArgs;
           const findRes: FindOnPageResult = await findOnPage(task.tabId, args, freshSnapshot);
+          const registered = task.elementRegistry.registerFromFindMatches(
+            findRes.matches,
+            task.turnIndex
+          );
+          for (let i = 0; i < findRes.matches.length; i++) {
+            if (typeof findRes.matches[i].refId !== 'number' && registered[i]) {
+              findRes.matches[i].refId = registered[i].refId;
+            }
+          }
           if (findRes.scrolledToFirst) {
             task.scrollStagnation = { consecutiveZeroScrolls: 0, lastZeroScrollDirection: null };
           }
@@ -689,14 +922,16 @@ export class AgentOrchestrator {
             .map((m, idx) => {
               const refTag = typeof m.refId === 'number' ? `[${m.refId}] ` : '';
               const paneTag = m.paneId ? ` pane:${m.paneId}` : '';
-              return `${idx + 1}. ${refTag}y:${Math.round(m.y)}${paneTag} "${m.text}" — ${m.snippet}`;
+              const visTag = m.visibility ? ` (${m.visibility})` : '';
+              return `${idx + 1}. ${refTag}y:${Math.round(m.y)}${paneTag}${visTag} "${m.text}" — ${m.snippet}`;
             })
             .join('\n');
           const rawNote =
             findRes.totalMatches > 0
               ? `find_on_page("${findRes.query}"): ${findRes.totalMatches} match(es)${findRes.scrolledToFirst ? ' (scrolled to first)' : ''}\n${formattedMatches}`
               : `find_on_page("${findRes.query}"): 0 matches found on page. Try a shorter keyword or check [PAGE_OUTLINE].`;
-          task.pendingToolNote = sanitizeUntrustedPageContent(rawNote).sanitized;
+          const sanitized = sanitizeUntrustedPageContent(rawNote).sanitized;
+          task.pendingToolNote = loopGuardNote ? `${sanitized}\n${loopGuardNote}` : sanitized;
           task.history.push({
             turn: task.turnIndex,
             url: freshSnapshot.url,
@@ -744,7 +979,8 @@ export class AgentOrchestrator {
           }
 
           const baseNote = `scroll_to: ${scrollRes.message} (moved ${scrollRes.movedPx}px, scrollTop ${scrollRes.scrollTop}/${scrollRes.maxScrollTop}${scrollRes.paneId ? `, pane ${scrollRes.paneId}` : ''})`;
-          task.pendingToolNote = stagnation.note ? `${baseNote}\n${stagnation.note}` : baseNote;
+          const extraNotes = [stagnation.note, loopGuardNote].filter(Boolean).join('\n');
+          task.pendingToolNote = extraNotes ? `${baseNote}\n${extraNotes}` : baseNote;
 
           const targetLabel =
             args.text ||
@@ -772,6 +1008,133 @@ export class AgentOrchestrator {
                 label: targetLabel,
                 status: scrollRes.success ? 'done' : 'failed',
                 detail: scrollRes.message,
+              },
+            ],
+          });
+          continue;
+        }
+
+        if (call.name === 'run_routine') {
+          const args = call.args as unknown as RunRoutineArgs;
+          let routineSnapshot = freshSnapshot;
+
+          const routineRes = await runLocalRoutine(args, {
+            executeStep: async (step) => {
+              if (step.action === 'scroll_to') {
+                const paneId =
+                  step.pane === 'active'
+                    ? routineSnapshot.siteProfile?.primaryScrollPaneId ??
+                      routineSnapshot.scrollContainers?.[0]?.paneId
+                    : step.pane;
+                const sRes = await scrollToTarget(
+                  task.tabId,
+                  {
+                    ref_id: step.ref_id,
+                    text: step.text,
+                    pane_id: paneId,
+                    position: step.position,
+                  },
+                  routineSnapshot
+                );
+                return {
+                  ok: sRes.success,
+                  effect: Math.abs(sRes.movedPx) > 0 ? 'content_changed' : 'no_change',
+                  detail: sRes.message,
+                };
+              }
+
+              const macroStep: MacroAction = {
+                action: step.action,
+                ref_id: step.ref_id,
+                text: step.text,
+                nth: step.nth,
+                value: step.value,
+                wait_ms: step.wait_ms,
+              };
+              const batchOpts = {
+                tabId: task.tabId,
+                steps: [macroStep],
+                snapshot: routineSnapshot,
+                mode,
+                profile,
+                signal: task.abortController.signal,
+                registry: task.elementRegistry,
+              } as ExecuteMacroOptions;
+              const mRes = await executeMacroBatch(batchOpts);
+              const out = mRes.outcomes[0];
+              if (mRes.abortedReason === 'element_not_found') {
+                return {
+                  ok: false,
+                  targetAbsent: true,
+                  effect: 'no_change' as ActionEffectKind,
+                  detail: out?.error ?? 'Target element not found',
+                };
+              }
+              const eff: ActionEffectKind =
+                out?.effect ?? (mRes.abortedReason === 'navigation' ? 'navigated' : 'no_change');
+              return {
+                ok: mRes.success,
+                effect: eff,
+                detail: out?.effectDetail ?? out?.error ?? eff,
+              };
+            },
+            getPageSignature: async () =>
+              capturePageSignature(task.tabId).catch(() =>
+                fallbackSignatureFromSnapshot(routineSnapshot)
+              ),
+            detectQuiz: async () => {
+              try {
+                routineSnapshot = await captureSpatialSnapshot(task.tabId, null);
+                task.elementRegistry.registerFromSnapshot(routineSnapshot.elements, task.turnIndex);
+                return detectQuizFromSnapshot(routineSnapshot);
+              } catch {
+                return false;
+              }
+            },
+            getCurrentUrl: async () => {
+              const t = await chrome.tabs.get(task.tabId).catch(() => null);
+              return t?.url ?? routineSnapshot.url;
+            },
+            isBudgetReached: () => {
+              const m = sessionManager.getState().metrics;
+              const cap = m.sessionTokenBudgetCap ?? DEFAULT_USER_PREFS.tokenBudgetCap;
+              return shouldPauseForBudget(m.sessionTotalTokens, cap).shouldPause;
+            },
+            isAborted: () => task.abortController.signal.aborted,
+            onProgress: (progress: RoutineProgressState) => {
+              void sessionManager.patch({ routineProgress: progress });
+            },
+          });
+
+          task.routinePagesCompleted += routineRes.completedPages;
+          task.lastSnapshot = null; // Force fresh full Spatial-DOM after routine returns
+          if (routineRes.stopReason === 'quiz_detected') {
+            task.isQuizTurn = true;
+          } else if (routineRes.stopReason === 'no_effect_twice') {
+            task.previousTurnFailed = true;
+          }
+
+          task.pendingToolNote = `run_routine("${args.name ?? 'Local Routine'}") finished: completedPages=${routineRes.completedPages}, iterations=${routineRes.completedIterations}, stopReason=${routineRes.stopReason}. ${routineRes.detail}`;
+          task.history.push({
+            turn: task.turnIndex,
+            url: freshSnapshot.url,
+            actionSummary: `run_routine("${args.name ?? 'Local Routine'}")`,
+            outcome: `${routineRes.completedPages} pages done · stopped: ${routineRes.stopReason}`,
+          });
+          await sessionManager.appendMessage({
+            id: `msg-${Date.now()}`,
+            role: 'agent',
+            text: `Routine "${args.name ?? 'Local Routine'}": ${routineRes.completedPages} page${routineRes.completedPages === 1 ? '' : 's'} completed (${routineRes.stopReason})`,
+            timestamp: Date.now(),
+            model: turnResponse.modelUsed,
+            turnTokens: turnTotal,
+            steps: [
+              {
+                id: `step-${Date.now()}`,
+                action: 'run_routine',
+                label: `${routineRes.completedPages} pages · ${routineRes.stopReason}`,
+                status: routineRes.completedPages > 0 ? 'done' : 'failed',
+                detail: routineRes.detail,
               },
             ],
           });
@@ -830,6 +1193,7 @@ export class AgentOrchestrator {
               refId: s.ref_id,
               label:
                 target?.label ||
+                s.text ||
                 (s.action === 'scroll'
                   ? `Scroll ${s.delta_y ?? 480}px`
                   : s.action === 'press_key'
@@ -851,25 +1215,27 @@ export class AgentOrchestrator {
           });
 
           const stepStates = [...initialSteps];
-          const macroRes = await executeMacroBatch({
+          const macroOpts = {
             tabId: task.tabId,
             steps,
             snapshot: freshSnapshot,
             mode,
             profile,
             signal: task.abortController.signal,
+            registry: task.elementRegistry,
             onStepUpdate: (outcome) => {
               if (stepStates[outcome.index]) {
                 stepStates[outcome.index] = {
                   ...stepStates[outcome.index],
                   status: outcome.status,
                   coords: outcome.targetCoords ?? stepStates[outcome.index].coords,
-                  detail: outcome.error,
+                  detail: outcome.error ?? outcome.effectDetail,
                 };
                 void sessionManager.updateMessage(batchMsgId, { steps: [...stepStates] });
               }
             },
-          });
+          } as ExecuteMacroOptions;
+          const macroRes = await executeMacroBatch(macroOpts);
 
           if (macroRes.abortedReason === 'user_stopped') {
             return;
@@ -913,23 +1279,44 @@ export class AgentOrchestrator {
             }
           }
 
+          const clickOutcomes = macroRes.outcomes.filter((o) => o.action.action === 'click');
+          const allClicksNoEffect =
+            clickOutcomes.length > 0 && clickOutcomes.every((o) => o.effect === 'no_change');
+          if (allClicksNoEffect) {
+            task.previousTurnFailed = true;
+          }
+
           task.previousTurnFailed = task.previousTurnFailed || !macroRes.success;
           task.history.push({
             turn: task.turnIndex,
             url: freshSnapshot.url,
             actionSummary: args.rationale || `Macro (${macroRes.completedCount}/${macroRes.totalCount})`,
             outcome: macroRes.success
-              ? `Done (${macroRes.completedCount}/${macroRes.totalCount})`
+              ? allClicksNoEffect
+                ? `Done (${macroRes.completedCount}/${macroRes.totalCount}) · EFFECT: no_change`
+                : `Done (${macroRes.completedCount}/${macroRes.totalCount})`
               : `Stopped: ${macroRes.abortedReason}${macroRes.validationAlertText ? ` (${macroRes.validationAlertText})` : ''}`,
           });
 
+          const macroNotes: string[] = [];
           if (macroRes.validationAlertText) {
-            task.pendingToolNote = `Validation error appeared on page: "${macroRes.validationAlertText}". Fix the invalid field before continuing.`;
+            macroNotes.push(
+              `Validation error appeared on page: "${macroRes.validationAlertText}". Fix the invalid field before continuing.`
+            );
           } else if (!macroRes.success) {
             const firstErr = macroRes.outcomes.find((o) => o.error)?.error;
-            task.pendingToolNote = `Macro stopped (${macroRes.abortedReason}): ${firstErr ?? 'Check updated Spatial-DOM.'}`;
-          } else if (scrollBreakerNote) {
-            task.pendingToolNote = scrollBreakerNote;
+            macroNotes.push(
+              `Macro stopped (${macroRes.abortedReason}): ${firstErr ?? 'Check updated Spatial-DOM.'}`
+            );
+          } else if (allClicksNoEffect) {
+            macroNotes.push(
+              'EFFECT: no_change — click produced no observable page, heading, or DOM change. Do NOT repeat the same click blindly; verify visibility, scroll pane, or try a text-targeted click.'
+            );
+          }
+          if (scrollBreakerNote) macroNotes.push(scrollBreakerNote);
+          if (loopGuardNote) macroNotes.push(loopGuardNote);
+          if (macroNotes.length > 0) {
+            task.pendingToolNote = macroNotes.join('\n');
           }
 
           // Small settle pause after clicks/navigation before next perception
@@ -966,17 +1353,29 @@ export class AgentOrchestrator {
     }
     await debuggerManager.detachAll();
 
+    const taskSummary: TaskCompletionSummary | undefined = task
+      ? {
+          taskTotalTokens: task.taskTotalTokens,
+          taskLlmCalls: task.taskLlmCalls,
+          routinePagesCompleted:
+            task.routinePagesCompleted > 0 ? task.routinePagesCompleted : undefined,
+        }
+      : undefined;
+
     await sessionManager.patch({
       status,
       debuggerAttached: false,
       pendingReview: null,
       pendingHandoff: null,
+      pendingBudgetPause: null,
       lastError: status === 'error' ? summary : undefined,
     });
 
-    await sessionManager.appendMessage(
-      makeMessage(status === 'error' ? 'system' : 'agent', summary, tone)
-    );
+    const finalMsg = makeMessage(status === 'error' ? 'system' : 'agent', summary, tone);
+    if (taskSummary) {
+      finalMsg.taskSummary = taskSummary;
+    }
+    await sessionManager.appendMessage(finalMsg);
   }
 }
 

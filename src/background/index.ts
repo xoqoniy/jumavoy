@@ -77,6 +77,16 @@ async function handlePortMessage(
       break;
     }
 
+    case 'CONTINUE_BUDGET': {
+      await orchestrator.continueAfterBudget(msg.payload.pauseId, msg.payload.extraTokens);
+      break;
+    }
+
+    case 'STOP_BUDGET': {
+      await orchestrator.stopAfterBudget(msg.payload.pauseId);
+      break;
+    }
+
     case 'VERIFY_API_KEY': {
       const result = await verifyGeminiApiKey(msg.payload);
       if (result.valid && result.resolvedProvider) {

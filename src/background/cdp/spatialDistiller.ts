@@ -2,6 +2,7 @@ import type {
   LayoutZone,
   PageOutlineItem,
   ScrollContainerInfo,
+  SiteAdaptationProfile,
   SpatialElement,
   SpatialElementFlag,
   SpatialElementRole,
@@ -13,6 +14,7 @@ import { TOKEN_BUDGETS } from '../../shared/constants';
 import { estimateTokens } from '../../shared/tokenEstimator';
 import { debuggerManager } from './debuggerManager';
 import { collectAllFramesData, type FrameBridgeCollection } from './frameBridge';
+import { classifySiteArchetype } from './siteAdapter';
 
 // ============================================================================
 // Raw CDP Payload Shapes (Subset needed for O(N) Fusion)
@@ -1086,6 +1088,25 @@ export function distillSpatialSnapshot(input: DistillInput): SpatialSnapshot {
     ? sanitizeWireText(input.frameBridge.viewportText, 760)
     : sanitizeWireText(cdpProsePieces.join(' · '), 760);
 
+  const preSnapshot: SpatialSnapshot = {
+    snapshotId: '',
+    tabId,
+    url,
+    title: sanitizeWireText(title, 60),
+    capturedAt: 0,
+    viewport,
+    hasActiveModal,
+    elements: kept.map((c) => c.element),
+    outline: mergedOutline.length > 0 ? mergedOutline : undefined,
+    scrollContainers: scrollContainers.length > 0 ? scrollContainers : undefined,
+    viewportText: rawViewportText || undefined,
+    zoneBounds: {},
+    wireText: '',
+    estimatedTokens: 0,
+    wasTruncated: false,
+  };
+  const siteProfile = classifySiteArchetype(preSnapshot);
+
   // 5. Serialize with Priority Culling & Compact Ref ID Assignment to guarantee <= 950 tokens
   const { wireText, elements, zoneBounds, estimatedTokens, wasTruncated } = serializeWithBudget(
     kept,
@@ -1096,6 +1117,7 @@ export function distillSpatialSnapshot(input: DistillInput): SpatialSnapshot {
       outline: mergedOutline,
       scrollContainers,
       viewportText: rawViewportText,
+      siteProfile,
       previousRefMap,
       nextRefStart: input.nextRefStart,
     }
@@ -1109,6 +1131,7 @@ export function distillSpatialSnapshot(input: DistillInput): SpatialSnapshot {
     capturedAt: Date.now(),
     viewport,
     hasActiveModal,
+    siteProfile,
     elements,
     outline: mergedOutline.length > 0 ? mergedOutline : undefined,
     scrollContainers: scrollContainers.length > 0 ? scrollContainers : undefined,
@@ -1156,6 +1179,7 @@ interface SerializeExtras {
   outline: PageOutlineItem[];
   scrollContainers: ScrollContainerInfo[];
   viewportText: string;
+  siteProfile?: SiteAdaptationProfile;
   previousRefMap?: Map<number, number>;
   nextRefStart?: number;
 }
@@ -1293,6 +1317,11 @@ function serializeWithBudget(
     assignCompactRefIds(orderedForRefs, extras.previousRefMap, extras.nextRefStart);
 
     const lines: string[] = ['<PAGE_STATE>', headerLine];
+    if (extras.siteProfile) {
+      lines.push(
+        `SITE: ${extras.siteProfile.archetype} | ${sanitizeWireText(extras.siteProfile.strategyHint, 90)}`
+      );
+    }
 
     // Append compact [PAGE_OUTLINE] header (headings + inner scroll panes)
     if (maxOutlineHeadings > 0 || extras.scrollContainers.length > 0) {

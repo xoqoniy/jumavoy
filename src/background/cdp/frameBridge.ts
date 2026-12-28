@@ -1,6 +1,7 @@
 import type {
   FindOnPageMatch,
   FindOnPageResult,
+  MatchVisibilityStatus,
   PageOutlineItem,
   ScrollContainerInfo,
   ScrollToArgs,
@@ -78,6 +79,63 @@ export interface ScrollDeltaOutcome {
   maxScrollTop: number;
   boundaryReached?: 'top' | 'bottom';
   paneId?: string;
+}
+
+const MATCH_VISIBILITY_RANK: Record<MatchVisibilityStatus, number> = {
+  visible: 0,
+  offscreen: 1,
+  disabled: 2,
+  hidden: 3,
+};
+
+/**
+ * Filters non-actionable (hidden, disabled, completed) duplicate matches by default
+ * and ranks remaining matches: visible > offscreen > disabled > hidden, breaking ties
+ * by smaller distanceFromActive (fixes R2).
+ */
+export function rankAndFilterFindMatches(
+  matches: FindOnPageMatch[],
+  opts?: { includeHidden?: boolean; maxResults?: number }
+): FindOnPageMatch[] {
+  const includeHidden = Boolean(opts?.includeHidden);
+
+  const filtered = includeHidden
+    ? matches.slice()
+    : matches.filter((m) => {
+        if (m.visibility === 'hidden' || m.visibility === 'disabled') return false;
+        if (m.isDisabled === true) return false;
+        if (m.isCompleted === true) return false;
+        return true;
+      });
+
+  filtered.sort((a, b) => {
+    const visA = MATCH_VISIBILITY_RANK[a.visibility ?? (a.inViewport === false ? 'offscreen' : 'visible')];
+    const visB = MATCH_VISIBILITY_RANK[b.visibility ?? (b.inViewport === false ? 'offscreen' : 'visible')];
+    if (visA !== visB) return visA - visB;
+
+    const disA = a.isDisabled ? 1 : 0;
+    const disB = b.isDisabled ? 1 : 0;
+    if (disA !== disB) return disA - disB;
+
+    const compA = a.isCompleted ? 1 : 0;
+    const compB = b.isCompleted ? 1 : 0;
+    if (compA !== compB) return compA - compB;
+
+    const distA = typeof a.distanceFromActive === 'number' ? a.distanceFromActive : Number.MAX_SAFE_INTEGER;
+    const distB = typeof b.distanceFromActive === 'number' ? b.distanceFromActive : Number.MAX_SAFE_INTEGER;
+    if (distA !== distB) return distA - distB;
+
+    const vpA = a.inViewport ? 0 : 1;
+    const vpB = b.inViewport ? 0 : 1;
+    if (vpA !== vpB) return vpA - vpB;
+
+    return a.y - b.y;
+  });
+
+  if (typeof opts?.maxResults === 'number' && opts.maxResults > 0) {
+    return filtered.slice(0, opts.maxResults);
+  }
+  return filtered;
 }
 
 /**
@@ -730,13 +788,15 @@ export async function collectAllFramesData(tabId: number): Promise<FrameBridgeCo
 }
 
 /**
- * Searches all text, headings, and interactive elements across all frames & Shadow DOMs.
+ * Searches all text, headings, and interactive elements across all frames & Shadow DOMs
+ * using Unicode-normalized matching and visibility-ranked filtering (fixes R2 & R5).
  */
 export async function findOnPageAcrossFrames(
   tabId: number,
   query: string,
   maxResults = 8,
-  autoScroll = false
+  autoScroll = false,
+  includeHidden = false
 ): Promise<FindOnPageResult> {
   const cleanQuery = query.trim();
   if (!cleanQuery || typeof chrome === 'undefined' || !chrome.scripting?.executeScript) {
@@ -746,21 +806,42 @@ export async function findOnPageAcrossFrames(
   try {
     const rawResults = await chrome.scripting.executeScript({
       target: { tabId, allFrames: true },
-      args: [cleanQuery, Math.max(1, Math.min(20, maxResults)), autoScroll],
+      args: [cleanQuery, Math.max(1, Math.min(25, maxResults * 3)), autoScroll],
       func: (q: string, limit: number, doScroll: boolean) => {
-        const lowerQ = q.toLowerCase();
+        const normText = (raw: string): string =>
+          raw
+            .replace(/[\u200B-\u200F\u202A-\u202E\uFEFF]/g, '')
+            .replace(/[\u2018\u2019\u201B\u02BC\u2032`´]/g, "'")
+            .replace(/[\u201C\u201D\u201E\u201F\u2033]/g, '"')
+            .replace(/[\u2010\u2011\u2012\u2013\u2014\u2015\u2212]/g, '-')
+            .replace(/[\u00A0\u2007\u202F]/g, ' ')
+            .replace(/\s+/g, ' ')
+            .trim()
+            .toLowerCase();
+
+        const normQ = normText(q);
         const matches: Array<{
           text: string;
           snippet: string;
           y: number;
           paneId?: string;
+          visibility: 'visible' | 'offscreen' | 'hidden' | 'disabled';
+          inViewport: boolean;
+          distanceFromActive: number;
+          isDisabled: boolean;
+          isCompleted: boolean;
           score: number;
         }> = [];
-        let firstMatchEl: Element | null = null;
+        let bestActionableEl: Element | null = null;
+        let bestActionableScore = -Infinity;
         let scrolled = false;
 
         const clean = (s: string, max: number) =>
           s.replace(/\s+/g, ' ').replace(/"/g, "'").trim().slice(0, max);
+
+        const vw = window.innerWidth || document.documentElement?.clientWidth || 1280;
+        const vh = window.innerHeight || document.documentElement?.clientHeight || 800;
+        const activeCenterY = vh / 2;
 
         // Traverse document + open Shadow DOMs
         const nodes: Element[] = [];
@@ -784,10 +865,6 @@ export async function findOnPageAcrossFrames(
         const scrollY = window.scrollY || document.documentElement?.scrollTop || 0;
 
         for (const el of nodes) {
-          const style = window.getComputedStyle(el);
-          if (style.display === 'none' || style.visibility === 'hidden') continue;
-
-          // Prefer leaf-ish or heading/interactive elements
           const tag = el.tagName.toLowerCase();
           const isInteractiveOrHeading =
             tag === 'h1' ||
@@ -796,6 +873,7 @@ export async function findOnPageAcrossFrames(
             tag === 'button' ||
             tag === 'a' ||
             el.getAttribute('role') === 'button' ||
+            el.getAttribute('role') === 'link' ||
             el.getAttribute('role') === 'heading';
           if (!isInteractiveOrHeading && el.children.length > 3) continue;
 
@@ -807,48 +885,98 @@ export async function findOnPageAcrossFrames(
           ).trim();
           if (!rawText) continue;
 
-          const lowerText = rawText.toLowerCase();
-          const pos = lowerText.indexOf(lowerQ);
+          const normRaw = normText(rawText);
+          const pos = normRaw.indexOf(normQ);
           if (pos === -1) continue;
 
+          const style = window.getComputedStyle(el);
+          const rect = el.getBoundingClientRect();
+          const isCssHidden =
+            style.display === 'none' ||
+            style.visibility === 'hidden' ||
+            style.visibility === 'collapse' ||
+            parseFloat(style.opacity || '1') === 0 ||
+            rect.width < 2 ||
+            rect.height < 2 ||
+            Boolean(el.closest('[hidden], [aria-hidden="true"]'));
+
+          const isDisabled =
+            el.hasAttribute('disabled') ||
+            el.getAttribute('aria-disabled') === 'true' ||
+            /\bdisabled\b/i.test(typeof el.className === 'string' ? el.className : '');
+
+          const isCompleted =
+            el.getAttribute('data-completed') === 'true' ||
+            el.getAttribute('aria-pressed') === 'true' ||
+            /\b(completed|is-complete|done)\b/i.test(typeof el.className === 'string' ? el.className : '');
+
+          const inViewport =
+            !isCssHidden &&
+            rect.bottom >= 0 &&
+            rect.top <= vh &&
+            rect.right >= 0 &&
+            rect.left <= vw;
+
+          const visibility: 'visible' | 'offscreen' | 'hidden' | 'disabled' = isCssHidden
+            ? 'hidden'
+            : isDisabled
+              ? 'disabled'
+              : inViewport
+                ? 'visible'
+                : 'offscreen';
+
           const text = clean(rawText, 72);
-          const dedupKey = text.toLowerCase();
+          const yRounded = Math.round(rect.top + scrollY);
+          // Dedup only identical matches at essentially the same position & visibility
+          const dedupKey = `${normText(text)}:${visibility}:${Math.round(yRounded / 20)}`;
           if (seen.has(dedupKey)) continue;
           seen.add(dedupKey);
 
           const start = Math.max(0, pos - 30);
           const snippet = clean(rawText.slice(start, start + 110), 110);
-          const rect = el.getBoundingClientRect();
           const paneEl = el.closest('[data-jumavoy-pane]');
           const paneId = paneEl?.getAttribute('data-jumavoy-pane') || undefined;
+          const distanceFromActive = Math.round(
+            Math.abs((rect.top + rect.height / 2) - activeCenterY)
+          );
 
           const score =
-            (lowerText === lowerQ ? 100 : 50) +
-            (isInteractiveOrHeading ? 25 : 0) +
-            (rect.width > 0 && rect.height > 0 ? 10 : 0);
+            (visibility === 'visible' ? 200 : visibility === 'offscreen' ? 120 : visibility === 'disabled' ? 20 : 0) +
+            (normRaw === normQ ? 100 : 50) +
+            (isInteractiveOrHeading ? 25 : 0) -
+            (isCompleted ? 60 : 0) -
+            Math.min(50, Math.round(distanceFromActive / 50));
 
-          if (!firstMatchEl) firstMatchEl = el;
+          if (visibility !== 'hidden' && visibility !== 'disabled' && !isCompleted && score > bestActionableScore) {
+            bestActionableScore = score;
+            bestActionableEl = el;
+          }
+
           matches.push({
             text,
             snippet,
-            y: Math.round(rect.top + scrollY),
+            y: yRounded,
             paneId,
+            visibility,
+            inViewport,
+            distanceFromActive,
+            isDisabled,
+            isCompleted,
             score,
           });
         }
 
-        matches.sort((a, b) => b.score - a.score || a.y - b.y);
+        matches.sort((a, b) => b.score - a.score || a.distanceFromActive - b.distanceFromActive);
 
-        if (doScroll && firstMatchEl) {
-          // Scroll all scrollable ancestors + target into center view
-          let anc: Element | null = firstMatchEl.parentElement;
+        if (doScroll && bestActionableEl) {
+          let anc: Element | null = bestActionableEl.parentElement;
           while (anc && anc !== document.documentElement) {
             const st = window.getComputedStyle(anc);
             if (
               (st.overflowY === 'auto' || st.overflowY === 'scroll' || st.overflowY === 'overlay') &&
               anc.scrollHeight > anc.clientHeight + 4
             ) {
-              const targetR = firstMatchEl.getBoundingClientRect();
+              const targetR = bestActionableEl.getBoundingClientRect();
               const ancR = anc.getBoundingClientRect();
               const delta = targetR.top - ancR.top - ancR.height / 2 + targetR.height / 2;
               anc.scrollTop += delta;
@@ -856,7 +984,7 @@ export async function findOnPageAcrossFrames(
             anc = anc.parentElement;
           }
           try {
-            firstMatchEl.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'nearest' });
+            bestActionableEl.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'nearest' });
             scrolled = true;
           } catch {
             // ignore
@@ -866,18 +994,34 @@ export async function findOnPageAcrossFrames(
         return {
           total: matches.length,
           scrolled,
-          matches: matches.slice(0, limit).map(({ text, snippet, y, paneId }) => ({
-            text,
-            snippet,
-            y,
-            paneId,
-          })),
+          matches: matches.slice(0, limit).map(
+            ({
+              text,
+              snippet,
+              y,
+              paneId,
+              visibility,
+              inViewport,
+              distanceFromActive,
+              isDisabled,
+              isCompleted,
+            }) => ({
+              text,
+              snippet,
+              y,
+              paneId,
+              visibility,
+              inViewport,
+              distanceFromActive,
+              isDisabled,
+              isCompleted,
+            })
+          ),
         };
       },
     });
 
     const allMatches: FindOnPageMatch[] = [];
-    let totalMatches = 0;
     let scrolledToFirst = false;
 
     for (const r of rawResults ?? []) {
@@ -885,29 +1029,253 @@ export async function findOnPageAcrossFrames(
         | {
             total: number;
             scrolled: boolean;
-            matches: Array<{ text: string; snippet: string; y: number; paneId?: string }>;
+            matches: Array<{
+              text: string;
+              snippet: string;
+              y: number;
+              paneId?: string;
+              visibility: MatchVisibilityStatus;
+              inViewport: boolean;
+              distanceFromActive: number;
+              isDisabled: boolean;
+              isCompleted: boolean;
+            }>;
           }
         | undefined;
       if (!payload) continue;
-      totalMatches += payload.total;
       if (payload.scrolled) scrolledToFirst = true;
-      const fId = r.frameId && r.frameId > 0 ? `oopif-${r.frameId}` : undefined;
+      const frameIdx = typeof r.frameId === 'number' ? r.frameId : 0;
+      const fId = frameIdx > 0 ? `oopif-${frameIdx}` : undefined;
       for (const m of payload.matches) {
         allMatches.push({
           ...m,
           frameId: fId,
+          frameIndex: frameIdx,
         });
       }
     }
 
+    const ranked = rankAndFilterFindMatches(allMatches, { includeHidden, maxResults });
+    const actionableTotal = rankAndFilterFindMatches(allMatches, { includeHidden }).length;
+
     return {
       query: cleanQuery,
-      totalMatches,
-      matches: allMatches.slice(0, maxResults),
+      totalMatches: actionableTotal,
+      matches: ranked,
       scrolledToFirst,
     };
   } catch {
     return { query: cleanQuery, totalMatches: 0, matches: [], scrolledToFirst: false };
+  }
+}
+
+/**
+ * Scrolls an element inside its frame (including inner scroll containers), reads its live
+ * bounding rect, and maps it to top-level viewport coordinates so CDP Input.dispatchMouseEvent
+ * can deliver a trusted click even inside cross-origin iframes (fixes R3).
+ */
+export async function scrollElementInFrameAndGetTopRect(
+  tabId: number,
+  frameIndex: number,
+  target: { text?: string; parentContext?: string; nth?: number }
+): Promise<{ cx: number; cy: number; inViewport: boolean; rect: SpatialRect } | null> {
+  if (typeof chrome === 'undefined' || !chrome.scripting?.executeScript) {
+    return null;
+  }
+  const text = (target.text ?? '').trim();
+  if (!text) return null;
+
+  try {
+    const frameTarget: chrome.scripting.InjectionTarget =
+      frameIndex >= 0 ? { tabId, frameIds: [frameIndex] } : { tabId, allFrames: true };
+
+    const frameResults = await chrome.scripting.executeScript({
+      target: frameTarget,
+      args: [text, target.parentContext ?? '', Math.max(1, target.nth ?? 1)],
+      func: (
+        label: string,
+        parentCtx: string,
+        nth: number
+      ): { url: string; localRect: SpatialRect; inFrameViewport: boolean } | null => {
+        const normText = (raw: string): string =>
+          raw
+            .replace(/[\u200B-\u200F\u202A-\u202E\uFEFF]/g, '')
+            .replace(/[\u2018\u2019\u201B\u02BC\u2032`´]/g, "'")
+            .replace(/[\u201C\u201D\u201E\u201F\u2033]/g, '"')
+            .replace(/[\u2010\u2011\u2012\u2013\u2014\u2015\u2212]/g, '-')
+            .replace(/[\u00A0\u2007\u202F]/g, ' ')
+            .replace(/\s+/g, ' ')
+            .trim()
+            .toLowerCase();
+
+        const want = normText(label);
+        const wantCtx = normText(parentCtx.split('·')[0] ?? '');
+
+        const candidates = Array.from(
+          document.querySelectorAll(
+            'button, a, input, select, textarea, [role="button"], [role="link"], [role="tab"], [role="option"], [role="checkbox"], [role="radio"], [role="switch"]'
+          )
+        );
+
+        const scored: Array<{ el: HTMLElement; score: number }> = [];
+        const vh = window.innerHeight || document.documentElement?.clientHeight || 800;
+        const vw = window.innerWidth || document.documentElement?.clientWidth || 1280;
+
+        for (const el of candidates) {
+          if (!(el instanceof HTMLElement)) continue;
+          const st = window.getComputedStyle(el);
+          if (
+            st.display === 'none' ||
+            st.visibility === 'hidden' ||
+            st.visibility === 'collapse' ||
+            parseFloat(st.opacity || '1') === 0 ||
+            el.closest('[hidden], [aria-hidden="true"]')
+          ) {
+            continue;
+          }
+          if (el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true') {
+            continue;
+          }
+          const r = el.getBoundingClientRect();
+          if (r.width < 2 || r.height < 2) continue;
+
+          const txt = normText(
+            el.getAttribute('aria-label') || el.innerText || el.textContent || el.getAttribute('title') || ''
+          );
+          if (!txt) continue;
+
+          let score = 0;
+          if (txt === want) score += 100;
+          else if (txt.includes(want)) score += 60;
+          else continue;
+
+          if (wantCtx) {
+            const card = el.closest('article, li, tr, section, [role="listitem"], [role="row"]');
+            if (card && normText(card.textContent || '').includes(wantCtx)) {
+              score += 50;
+            }
+          }
+          if (r.bottom >= 0 && r.top <= vh && r.right >= 0 && r.left <= vw) {
+            score += 40;
+          }
+          scored.push({ el, score });
+        }
+
+        if (scored.length === 0) return null;
+        scored.sort((a, b) => b.score - a.score);
+        const chosen = (scored[nth - 1] ?? scored[0]).el;
+
+        // Scroll all scrollable ancestors into center view inside this frame
+        let anc: Element | null = chosen.parentElement;
+        while (anc && anc !== document.documentElement) {
+          const st = window.getComputedStyle(anc);
+          if (
+            anc instanceof HTMLElement &&
+            (st.overflowY === 'auto' || st.overflowY === 'scroll' || st.overflowY === 'overlay') &&
+            anc.scrollHeight > anc.clientHeight + 4
+          ) {
+            const br = chosen.getBoundingClientRect();
+            const ar = anc.getBoundingClientRect();
+            if (br.top < ar.top + 8 || br.bottom > ar.bottom - 8) {
+              anc.scrollTop += br.top - ar.top - ar.height / 2 + br.height / 2;
+            }
+          }
+          anc = anc.parentElement;
+        }
+        try {
+          chosen.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'nearest' });
+        } catch {
+          // ignore
+        }
+
+        const finalR = chosen.getBoundingClientRect();
+        const localRect: SpatialRect = {
+          x: Math.round(finalR.left),
+          y: Math.round(finalR.top),
+          w: Math.round(Math.max(1, finalR.width)),
+          h: Math.round(Math.max(1, finalR.height)),
+          cx: Math.round(finalR.left + Math.max(1, finalR.width) / 2),
+          cy: Math.round(finalR.top + Math.max(1, finalR.height) / 2),
+        };
+        const inFrameViewport =
+          localRect.cx >= 0 && localRect.cx <= vw && localRect.cy >= 0 && localRect.cy <= vh;
+
+        return { url: window.location.href, localRect, inFrameViewport };
+      },
+    });
+
+    const hit = (frameResults ?? []).find((r) => r.result);
+    if (!hit?.result) return null;
+    const hitFrameId = typeof hit.frameId === 'number' ? hit.frameId : frameIndex;
+    const payload = hit.result as {
+      url: string;
+      localRect: SpatialRect;
+      inFrameViewport: boolean;
+    };
+
+    if (hitFrameId <= 0) {
+      return {
+        cx: payload.localRect.cx,
+        cy: payload.localRect.cy,
+        inViewport: payload.inFrameViewport,
+        rect: payload.localRect,
+      };
+    }
+
+    // Read top-level iframe slots to map child frame coordinates to top-level viewport
+    const topRes = await chrome.scripting.executeScript({
+      target: { tabId, frameIds: [0] },
+      func: (): { iframes: IframeSlotRect[]; vw: number; vh: number } => {
+        const iframes: IframeSlotRect[] = [];
+        const nodes = document.querySelectorAll('iframe');
+        for (let i = 0; i < nodes.length; i++) {
+          const el = nodes[i];
+          const r = el.getBoundingClientRect();
+          if (r.width >= 20 && r.height >= 20) {
+            iframes.push({
+              src: el.getAttribute('src') || '',
+              name: el.getAttribute('name') || '',
+              id: el.id || '',
+              x: Math.round(r.left),
+              y: Math.round(r.top),
+              w: Math.round(r.width),
+              h: Math.round(r.height),
+            });
+          }
+        }
+        return {
+          iframes,
+          vw: window.innerWidth || document.documentElement?.clientWidth || 1280,
+          vh: window.innerHeight || document.documentElement?.clientHeight || 800,
+        };
+      },
+    });
+
+    const topData = topRes?.[0]?.result as
+      | { iframes: IframeSlotRect[]; vw: number; vh: number }
+      | undefined;
+    const offsets = resolveFrameOffsets(topData?.iframes ?? [], [
+      { frameId: hitFrameId, url: payload.url },
+    ]);
+    const offset = offsets.get(hitFrameId) ?? { x: 0, y: 0 };
+    const mapped = mapIframeRectToViewport(payload.localRect, offset);
+    const vw = topData?.vw ?? 1280;
+    const vh = topData?.vh ?? 800;
+    const inTopViewport =
+      payload.inFrameViewport &&
+      mapped.cx >= 0 &&
+      mapped.cx <= vw &&
+      mapped.cy >= 0 &&
+      mapped.cy <= vh;
+
+    return {
+      cx: mapped.cx,
+      cy: mapped.cy,
+      inViewport: inTopViewport,
+      rect: mapped,
+    };
+  } catch {
+    return null;
   }
 }
 
@@ -1266,8 +1634,19 @@ export async function fallbackDomClickInFrame(
       target: injectionTarget,
       args: [target.label, target.parentContext ?? '', target.cx, target.cy],
       func: (label: string, parentCtx: string, cx: number, cy: number): boolean => {
-        const lowerLabel = label.trim().toLowerCase();
-        const lowerCtx = parentCtx.trim().toLowerCase().split('·')[0]?.trim() || '';
+        const normText = (raw: string): string =>
+          raw
+            .replace(/[\u200B-\u200F\u202A-\u202E\uFEFF]/g, '')
+            .replace(/[\u2018\u2019\u201B\u02BC\u2032`´]/g, "'")
+            .replace(/[\u201C\u201D\u201E\u201F\u2033]/g, '"')
+            .replace(/[\u2010\u2011\u2012\u2013\u2014\u2015\u2212]/g, '-')
+            .replace(/[\u00A0\u2007\u202F]/g, ' ')
+            .replace(/\s+/g, ' ')
+            .trim()
+            .toLowerCase();
+
+        const lowerLabel = normText(label);
+        const lowerCtx = normText(parentCtx.split('·')[0] ?? '');
 
         const candidates = Array.from(
           document.querySelectorAll(
@@ -1281,18 +1660,20 @@ export async function fallbackDomClickInFrame(
         for (const el of candidates) {
           if (!(el instanceof HTMLElement)) continue;
           const st = window.getComputedStyle(el);
-          if (st.display === 'none' || st.visibility === 'hidden') continue;
+          if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') === 0) {
+            continue;
+          }
+          if (el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true') {
+            continue;
+          }
 
-          const txt = (
+          const txt = normText(
             el.getAttribute('aria-label') ||
-            el.innerText ||
-            el.textContent ||
-            el.getAttribute('title') ||
-            ''
-          )
-            .replace(/\s+/g, ' ')
-            .trim()
-            .toLowerCase();
+              el.innerText ||
+              el.textContent ||
+              el.getAttribute('title') ||
+              ''
+          );
 
           if (!txt) continue;
           let score = 0;
@@ -1302,7 +1683,7 @@ export async function fallbackDomClickInFrame(
 
           if (lowerCtx) {
             const card = el.closest('article, li, tr, section, [role="listitem"], [role="row"]');
-            if (card && (card.textContent || '').toLowerCase().includes(lowerCtx)) {
+            if (card && normText(card.textContent || '').includes(lowerCtx)) {
               score += 50;
             }
           }

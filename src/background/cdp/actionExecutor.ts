@@ -1,4 +1,5 @@
 import type {
+  ActionEffectKind,
   ContentScriptMessage,
   ExecutionMode,
   FindOnPageArgs,
@@ -7,6 +8,7 @@ import type {
   MacroAction,
   MacroResult,
   MacroStepOutcome,
+  PageSignature,
   ProfileVault,
   ReadSectionArgs,
   ScrollToArgs,
@@ -22,9 +24,13 @@ import {
   collectAllFramesData,
   fallbackDomClickInFrame,
   findOnPageAcrossFrames,
+  rankAndFilterFindMatches,
   scrollContainerByDelta,
+  scrollElementInFrameAndGetTopRect,
   scrollToAcrossFrames,
 } from './frameBridge';
+import { ElementRegistry, normalizeMatchText } from './elementRegistry';
+import { capturePageSignature, comparePageSignatures } from './effectVerifier';
 import { evaluateStepSafety } from '../agent/safetyGate';
 
 export interface ExecuteMacroOptions {
@@ -34,6 +40,8 @@ export interface ExecuteMacroOptions {
   mode: ExecutionMode;
   profile: ProfileVault;
   signal: AbortSignal;
+  /** Optional persistent element registry for cross-turn ref durability & text targeting */
+  registry?: ElementRegistry;
   /** Skip safety gate on the very first step when resuming from user approval */
   approvedFirstStep?: boolean;
   onStepUpdate?: (outcome: MacroStepOutcome) => void;
@@ -158,31 +166,34 @@ export function paginateSectionText(
 }
 
 /**
- * Pure snapshot-level search fallback/enrichment for find_on_page.
+ * Pure snapshot-level search fallback/enrichment for find_on_page (Unicode-normalized).
  */
 export function searchSnapshotMatches(
   snapshot: SpatialSnapshot,
   query: string,
   maxResults = 8
 ): FindOnPageMatch[] {
-  const cleanQ = query.trim().toLowerCase();
+  const cleanQ = normalizeMatchText(query);
   if (!cleanQ) return [];
 
   const ranked: Array<{ match: FindOnPageMatch; score: number }> = [];
   const seen = new Set<string>();
 
   for (const el of snapshot.elements) {
-    const labelLower = el.label.toLowerCase();
-    const ctxLower = (el.parentContext ?? '').toLowerCase();
-    if (!labelLower.includes(cleanQ) && !ctxLower.includes(cleanQ)) continue;
+    const labelNorm = normalizeMatchText(el.label);
+    const ctxNorm = normalizeMatchText(el.parentContext ?? '');
+    if (!labelNorm.includes(cleanQ) && !ctxNorm.includes(cleanQ)) continue;
 
-    const key = `el:${el.refId}:${labelLower}`;
+    const key = `el:${el.refId}:${labelNorm}`;
     if (seen.has(key)) continue;
     seen.add(key);
 
+    const isDisabled = el.flags.includes('dis');
+    const inViewport = isPointInViewport(el.rect.cx, el.rect.cy, snapshot.viewport);
     const score =
-      (labelLower === cleanQ ? 100 : labelLower.includes(cleanQ) ? 75 : 55) +
-      (el.flags.includes('pri') ? 10 : 0);
+      (labelNorm === cleanQ ? 100 : labelNorm.includes(cleanQ) ? 75 : 55) +
+      (el.flags.includes('pri') ? 10 : 0) -
+      (isDisabled ? 50 : 0);
     ranked.push({
       score,
       match: {
@@ -191,24 +202,33 @@ export function searchSnapshotMatches(
         snippet: el.parentContext ? `${el.label} (${el.parentContext})` : el.label,
         y: Math.round(el.rect.y + snapshot.viewport.scrollY),
         frameId: el.frameId,
+        frameIndex: el.frameIndex,
         paneId: el.scrollContainerId,
+        visibility: isDisabled ? 'disabled' : inViewport ? 'visible' : 'offscreen',
+        inViewport,
+        isDisabled,
+        isCompleted: false,
       },
     });
   }
 
   for (const h of snapshot.outline ?? []) {
-    const hLower = h.text.toLowerCase();
-    if (!hLower.includes(cleanQ)) continue;
-    const key = `h:${hLower}`;
+    const hNorm = normalizeMatchText(h.text);
+    if (!hNorm.includes(cleanQ)) continue;
+    const key = `h:${hNorm}`;
     if (seen.has(key)) continue;
     seen.add(key);
 
     ranked.push({
-      score: hLower === cleanQ ? 95 : 65,
+      score: hNorm === cleanQ ? 95 : 65,
       match: {
         text: h.text,
         snippet: h.statusHint ? `${h.text} (${h.statusHint})` : h.text,
         y: h.y,
+        visibility: 'visible',
+        inViewport: true,
+        isDisabled: false,
+        isCompleted: false,
       },
     });
   }
@@ -689,11 +709,114 @@ async function checkValidationAlert(tabId: number): Promise<string | null> {
 }
 
 /**
+ * Resolves a macro step's target element from:
+ *  1. Current SpatialSnapshot by ref_id
+ *  2. Persistent ElementRegistry by ref_id (survives snapshot culling)
+ *  3. Text-targeted { text, nth, near_ref } via current snapshot -> ElementRegistry -> live findOnPage
+ */
+async function resolveStepTarget(
+  tabId: number,
+  step: MacroAction,
+  snapshot: SpatialSnapshot,
+  registry?: ElementRegistry
+): Promise<SpatialElement | undefined> {
+  if (typeof step.ref_id === 'number') {
+    const inSnap = snapshot.elements.find((e) => e.refId === step.ref_id);
+    if (inSnap) return inSnap;
+    const inReg = registry?.getByRef(step.ref_id);
+    if (inReg && registry) {
+      return registry.toSpatialElement(inReg);
+    }
+  }
+
+  const textQuery = step.text?.trim();
+  if (textQuery) {
+    const normQuery = normalizeMatchText(textQuery);
+    const nth = Math.max(1, Math.floor(step.nth ?? 1));
+    const anchorEl =
+      typeof step.near_ref === 'number'
+        ? snapshot.elements.find((e) => e.refId === step.near_ref) ??
+          (registry?.getByRef(step.near_ref)
+            ? registry.toSpatialElement(registry.getByRef(step.near_ref)!)
+            : undefined)
+        : undefined;
+
+    // Try current snapshot elements first (exact + substring, excluding disabled)
+    const snapCandidates = snapshot.elements
+      .filter((el) => !el.flags.includes('dis'))
+      .map((el) => {
+        const normLabel = normalizeMatchText(el.label);
+        const normCtx = normalizeMatchText(el.parentContext ?? '');
+        const matchRank =
+          normLabel === normQuery
+            ? 0
+            : normLabel.includes(normQuery)
+              ? 1
+              : normCtx.includes(normQuery)
+                ? 2
+                : -1;
+        if (matchRank === -1) return null;
+        const dist = anchorEl
+          ? Math.hypot(el.rect.cx - anchorEl.rect.cx, el.rect.cy - anchorEl.rect.cy)
+          : 0;
+        return { el, matchRank, dist };
+      })
+      .filter((x): x is { el: SpatialElement; matchRank: number; dist: number } => Boolean(x));
+
+    if (snapCandidates.length > 0) {
+      snapCandidates.sort((a, b) => a.matchRank - b.matchRank || a.dist - b.dist);
+      const chosen = snapCandidates[nth - 1]?.el;
+      if (chosen) return chosen;
+    }
+
+    // Try persistent ElementRegistry next
+    const regEntry = registry?.resolveByText(textQuery, {
+      nth,
+      nearRefId: step.near_ref,
+    });
+    if (regEntry && registry) {
+      return registry.toSpatialElement(regEntry);
+    }
+
+    // Live all-frames findOnPage fallback
+    const live = await findOnPage(
+      tabId,
+      { query: textQuery, max_results: Math.max(5, nth), auto_scroll: false },
+      snapshot,
+      registry
+    );
+    const matched = live.matches[nth - 1];
+    if (matched) {
+      if (typeof matched.refId === 'number' && registry) {
+        const reg = registry.getByRef(matched.refId);
+        if (reg) return registry.toSpatialElement(reg);
+      }
+      return {
+        refId: matched.refId ?? 0,
+        backendNodeId: 0,
+        frameId: matched.frameId,
+        frameIndex: matched.frameIndex,
+        scrollContainerId: matched.paneId,
+        role: 'btn',
+        label: matched.text,
+        flags: matched.isDisabled ? ['dis'] : [],
+        zone: 'MAIN',
+        rect: { x: 0, y: matched.y, w: 120, h: 32, cx: 60, cy: matched.y },
+        paintOrder: 0,
+      };
+    }
+  }
+
+  return undefined;
+}
+
+/**
  * Executes a deterministic macro batch (1-12 steps) with safety gating, highlight rings,
- * and automatic batch-abort on navigation, validation errors, or user stop.
+ * trusted iframe clicks, effect verification, and automatic batch-abort on navigation,
+ * validation errors, or user stop.
  */
 export async function executeMacroBatch(options: ExecuteMacroOptions): Promise<MacroResult> {
-  const { tabId, snapshot, mode, profile, signal, approvedFirstStep, onStepUpdate } = options;
+  const { tabId, snapshot, mode, profile, signal, registry, approvedFirstStep, onStepUpdate } = options;
   const steps = options.steps.slice(0, MAX_MACRO_STEPS);
   const outcomes: MacroStepOutcome[] = [];
   const startUrl = snapshot.url;
@@ -712,10 +835,7 @@ export async function executeMacroBatch(options: ExecuteMacroOptions): Promise<M
     }
 
     const step = steps[i];
-    const targetEl =
-      typeof step.ref_id === 'number'
-        ? snapshot.elements.find((e) => e.refId === step.ref_id)
-        : undefined;
+    const targetEl = await resolveStepTarget(tabId, step, snapshot, registry);
 
     // Review Requests Mode Gate (skips only on step 0 if explicitly approved by user)
     if (!(i === 0 && approvedFirstStep)) {
@@ -750,12 +870,18 @@ export async function executeMacroBatch(options: ExecuteMacroOptions): Promise<M
       step.action === 'upload_file';
 
     if (needsRef && !targetEl) {
+      const targetDesc =
+        typeof step.ref_id === 'number'
+          ? `[${step.ref_id}]`
+          : step.text
+            ? `"${step.text}"`
+            : '[?]';
       const failedOutcome: MacroStepOutcome = {
         index: i,
         action: step,
         status: 'failed',
         durationMs: Date.now() - stepStart,
-        error: `Element [${step.ref_id ?? '?'}] not found in current Spatial-DOM snapshot.`,
+        error: `Element ${targetDesc} not found in current Spatial-DOM snapshot or registry.`,
       };
       outcomes.push(failedOutcome);
       onStepUpdate?.(failedOutcome);
@@ -773,6 +899,15 @@ export async function executeMacroBatch(options: ExecuteMacroOptions): Promise<M
       let movedPx: number | undefined;
       let boundaryReached: 'top' | 'bottom' | undefined;
       let clickFallbackUsed: boolean | undefined;
+      let effect: ActionEffectKind | undefined;
+      let effectDetail: string | undefined;
+
+      const shouldVerifyEffect =
+        step.action === 'click' || step.action === 'press_key' || step.action === 'select';
+      let beforeSig: PageSignature | undefined;
+      if (shouldVerifyEffect) {
+        beforeSig = await capturePageSignature(tabId, targetEl);
+      }
 
       if (targetEl) {
         await sendOverlayHighlight(tabId, targetEl, step.action);
@@ -781,37 +916,74 @@ export async function executeMacroBatch(options: ExecuteMacroOptions): Promise<M
       switch (step.action) {
         case 'click': {
           const isOopif = typeof targetEl!.frameIndex === 'number' && targetEl!.frameIndex > 0;
-          const refreshed = await refreshElementCenter(tabId, targetEl!, snapshot.viewport);
-          coords = { cx: refreshed.cx, cy: refreshed.cy };
-
-          let inViewport = isPointInViewport(coords.cx, coords.cy, snapshot.viewport);
-          let objId = refreshed.objId;
-
-          // If still offscreen/negative after initial refresh, force ancestor scroll and re-check
-          if (!inViewport && !isOopif) {
-            objId = await scrollElementAncestorsIntoView(tabId, targetEl!.backendNodeId);
-            await sleep(90, signal);
-            const secondCheck = await refreshElementCenter(tabId, targetEl!, snapshot.viewport);
-            coords = { cx: secondCheck.cx, cy: secondCheck.cy };
-            inViewport = isPointInViewport(coords.cx, coords.cy, snapshot.viewport);
-          }
-
+          let inViewport = false;
+          let objId: string | null = null;
           let occluded = false;
-          if (inViewport && !isOopif) {
-            if (!objId) {
-              objId = await resolveRemoteObjectId(tabId, targetEl!.backendNodeId);
-            }
-            occluded = await checkElementOccludedAtPoint(tabId, objId, coords.cx, coords.cy);
-          }
 
-          if (!inViewport || occluded || isOopif) {
-            const fallbackOk = await dispatchDomClickFallback(tabId, targetEl!, objId, coords);
-            clickFallbackUsed = true;
-            if (!fallbackOk && inViewport) {
+          if (isOopif) {
+            // R3: Scroll inside the iframe, get fresh mapped top-level viewport coords,
+            // and dispatch trusted CDP Input.dispatchMouseEvent when in viewport!
+            const liveIframeRect = await scrollElementInFrameAndGetTopRect(
+              tabId,
+              targetEl!.frameIndex!,
+              {
+                text: targetEl!.label,
+                parentContext: targetEl!.parentContext,
+                nth: step.nth,
+              }
+            );
+            if (liveIframeRect) {
+              coords = { cx: liveIframeRect.cx, cy: liveIframeRect.cy };
+              inViewport =
+                liveIframeRect.inViewport &&
+                isPointInViewport(coords.cx, coords.cy, snapshot.viewport);
+            } else {
+              coords = { cx: targetEl!.rect.cx, cy: targetEl!.rect.cy };
+              inViewport = isPointInViewport(coords.cx, coords.cy, snapshot.viewport);
+            }
+
+            if (inViewport) {
               await dispatchTrustedClick(tabId, coords.cx, coords.cy);
+            } else {
+              const fallbackOk = await dispatchDomClickFallback(tabId, targetEl!, null, coords);
+              clickFallbackUsed = true;
+              if (!fallbackOk) {
+                throw new Error(
+                  `Iframe target "${targetEl!.label}" is offscreen (${coords.cx},${coords.cy}) and DOM click fallback failed.`
+                );
+              }
             }
           } else {
-            await dispatchTrustedClick(tabId, coords.cx, coords.cy);
+            const refreshed = await refreshElementCenter(tabId, targetEl!, snapshot.viewport);
+            coords = { cx: refreshed.cx, cy: refreshed.cy };
+            inViewport = isPointInViewport(coords.cx, coords.cy, snapshot.viewport);
+            objId = refreshed.objId;
+
+            // If still offscreen/negative after initial refresh, force ancestor scroll and re-check
+            if (!inViewport && targetEl!.backendNodeId > 0) {
+              objId = await scrollElementAncestorsIntoView(tabId, targetEl!.backendNodeId);
+              await sleep(90, signal);
+              const secondCheck = await refreshElementCenter(tabId, targetEl!, snapshot.viewport);
+              coords = { cx: secondCheck.cx, cy: secondCheck.cy };
+              inViewport = isPointInViewport(coords.cx, coords.cy, snapshot.viewport);
+            }
+
+            if (inViewport) {
+              if (!objId && targetEl!.backendNodeId > 0) {
+                objId = await resolveRemoteObjectId(tabId, targetEl!.backendNodeId);
+              }
+              occluded = await checkElementOccludedAtPoint(tabId, objId, coords.cx, coords.cy);
+            }
+
+            if (!inViewport || occluded) {
+              const fallbackOk = await dispatchDomClickFallback(tabId, targetEl!, objId, coords);
+              clickFallbackUsed = true;
+              if (!fallbackOk && inViewport) {
+                await dispatchTrustedClick(tabId, coords.cx, coords.cy);
+              }
+            } else {
+              await dispatchTrustedClick(tabId, coords.cx, coords.cy);
+            }
           }
           await sleep(160, signal);
           break;
@@ -946,6 +1118,13 @@ export async function executeMacroBatch(options: ExecuteMacroOptions): Promise<M
         }
       }
 
+      if (shouldVerifyEffect && beforeSig) {
+        const afterSig = await capturePageSignature(tabId, targetEl);
+        const eff = comparePageSignatures(beforeSig, afterSig);
+        effect = eff.effect;
+        effectDetail = eff.detail;
+      }
+
       const doneOutcome: MacroStepOutcome = {
         index: i,
         action: step,
@@ -956,6 +1135,8 @@ export async function executeMacroBatch(options: ExecuteMacroOptions): Promise<M
         ...(movedPx !== undefined ? { movedPx } : {}),
         ...(boundaryReached ? { boundaryReached } : {}),
         ...(clickFallbackUsed ? { clickFallbackUsed } : {}),
+        ...(effect ? { effect } : {}),
+        ...(effectDetail ? { effectDetail } : {}),
       };
       outcomes.push(doneOutcome);
       onStepUpdate?.(doneOutcome);
@@ -1029,15 +1210,19 @@ export async function executeMacroBatch(options: ExecuteMacroOptions): Promise<M
 
 /**
  * Searches all text, headings, and interactive elements across all frames, Shadow DOMs,
- * and inner scroll containers, enriching matches with snapshot refIds.
+ * and inner scroll containers, enriching matches with snapshot refIds and registering them
+ * in the persistent ElementRegistry (fixes R1, R2, R5).
  */
 export async function findOnPage(
   tabId: number,
   args: FindOnPageArgs,
-  snapshot: SpatialSnapshot
+  snapshot: SpatialSnapshot,
+  registry?: ElementRegistry,
+  turn = 0
 ): Promise<FindOnPageResult> {
   const maxResults = Math.max(1, Math.min(20, args.max_results ?? 8));
   const query = (args.query ?? '').trim();
+  const includeHidden = Boolean(args.include_hidden);
   if (!query) {
     return { query: '', totalMatches: 0, matches: [], scrolledToFirst: false };
   }
@@ -1046,31 +1231,53 @@ export async function findOnPage(
     tabId,
     query,
     maxResults,
-    Boolean(args.auto_scroll)
+    Boolean(args.auto_scroll),
+    includeHidden
   );
 
   if (domResult.matches.length > 0) {
-    // Enrich DOM matches with refIds from current SpatialSnapshot where possible
+    // Enrich DOM matches with refIds from current SpatialSnapshot where possible (Unicode-normalized)
     const enriched = domResult.matches.map((m) => {
-      const mLower = m.text.toLowerCase();
+      const mNorm = normalizeMatchText(m.text);
       const matchedEl = snapshot.elements.find((el) => {
-        const elLower = el.label.toLowerCase();
-        if (elLower === mLower || (el.parentContext && mLower.includes(el.parentContext.toLowerCase()))) {
+        const elNorm = normalizeMatchText(el.label);
+        if (elNorm === mNorm || (el.parentContext && mNorm.includes(normalizeMatchText(el.parentContext)))) {
           return true;
         }
         const absElY = el.rect.y + snapshot.viewport.scrollY;
-        return elLower.includes(mLower) && Math.abs(absElY - m.y) <= 80;
+        return elNorm.includes(mNorm) && Math.abs(absElY - m.y) <= 80;
       });
       return matchedEl ? { ...m, refId: matchedEl.refId } : m;
     });
+
+    const ranked = rankAndFilterFindMatches(enriched, { includeHidden, maxResults });
+    if (registry) {
+      const registered = registry.registerFromFindMatches(ranked, turn);
+      for (let idx = 0; idx < ranked.length; idx++) {
+        if (registered[idx]) {
+          ranked[idx] = { ...ranked[idx], refId: registered[idx].refId };
+        }
+      }
+    }
+
     return {
       ...domResult,
-      matches: enriched,
+      matches: ranked,
     };
   }
 
   // Fallback to searching current SpatialSnapshot elements + outline
-  const snapMatches = searchSnapshotMatches(snapshot, query, maxResults);
+  const rawSnapMatches = searchSnapshotMatches(snapshot, query, maxResults);
+  const snapMatches = rankAndFilterFindMatches(rawSnapMatches, { includeHidden, maxResults });
+  if (registry && snapMatches.length > 0) {
+    const registered = registry.registerFromFindMatches(snapMatches, turn);
+    for (let idx = 0; idx < snapMatches.length; idx++) {
+      if (registered[idx]) {
+        snapMatches[idx] = { ...snapMatches[idx], refId: registered[idx].refId };
+      }
+    }
+  }
+
   let scrolledToFirst = false;
   if (args.auto_scroll && snapMatches.length > 0 && typeof snapMatches[0].refId === 'number') {
     const firstEl = snapshot.elements.find((e) => e.refId === snapMatches[0].refId);

@@ -219,6 +219,59 @@ export interface PageOutlineItem {
   statusHint?: string;
 }
 
+export type SiteArchetype =
+  | 'lms_course'
+  | 'form'
+  | 'job_board'
+  | 'spa_feed'
+  | 'article_docs'
+  | 'general';
+
+export interface SiteAdaptationProfile {
+  archetype: SiteArchetype;
+  confidence: number;
+  hasContentIframe: boolean;
+  primaryScrollPaneId?: string;
+  strategyHint: string;
+}
+
+export type MatchVisibilityStatus = 'visible' | 'offscreen' | 'hidden' | 'disabled';
+
+export interface RegisteredElementEntry {
+  refId: number;
+  backendNodeId: number;
+  frameId?: string;
+  frameIndex?: number;
+  role: SpatialElementRole;
+  label: string;
+  normalizedLabel: string;
+  parentContext?: string;
+  paneId?: string;
+  rect: SpatialRect;
+  visibility: MatchVisibilityStatus;
+  lastSeenTurn: number;
+  source: 'snapshot' | 'find_on_page' | 'read_section';
+}
+
+export type ActionEffectKind = 'navigated' | 'content_changed' | 'no_change';
+
+export interface PageSignature {
+  url: string;
+  activeHeading: string;
+  scrollHeight: number;
+  scrollTop: number;
+  targetStateHash: string;
+  mutationCount: number;
+  activeElementTag: string;
+}
+
+export interface ActionEffectResult {
+  effect: ActionEffectKind;
+  detail: string;
+  before: PageSignature;
+  after: PageSignature;
+}
+
 export interface SpatialSnapshot {
   snapshotId: string;
   tabId: number;
@@ -228,6 +281,8 @@ export interface SpatialSnapshot {
   viewport: ViewportMetrics;
   /** True when a modal/dialog is open and background elements were pruned */
   hasActiveModal: boolean;
+  /** Detected website archetype for adaptive execution efficiency */
+  siteProfile?: SiteAdaptationProfile;
   /** Ordered list of visible, unoccluded spatial elements */
   elements: SpatialElement[];
   /** Whole-page document outline (H1-H3 headings including offscreen y-offsets) */
@@ -283,6 +338,12 @@ export type MacroActionType =
 export interface MacroAction {
   action: MacroActionType;
   ref_id?: number;
+  /** Text-targeted resolution at execution time (avoids stale ref_id failures) */
+  text?: string;
+  /** 1-based match index when multiple visible matches share the same text */
+  nth?: number;
+  /** Optional anchor ref_id to prefer the closest visible match */
+  near_ref?: number;
   value?: string;
   delta_y?: number;
   wait_ms?: number;
@@ -315,6 +376,10 @@ export interface MacroStepOutcome {
   boundaryReached?: 'top' | 'bottom';
   /** True if DOM .click() fallback was used due to sticky header/negative coords */
   clickFallbackUsed?: boolean;
+  /** Verified page effect after click/press_key/select */
+  effect?: ActionEffectKind;
+  /** Concise description of observed page change or no_change */
+  effectDetail?: string;
   error?: string;
 }
 
@@ -395,6 +460,8 @@ export interface FindOnPageArgs {
   query: string;
   max_results?: number;
   auto_scroll?: boolean;
+  /** When false (default), hides non-actionable hidden/disabled duplicate matches */
+  include_hidden?: boolean;
 }
 
 export interface FindOnPageMatch {
@@ -403,7 +470,81 @@ export interface FindOnPageMatch {
   snippet: string;
   y: number;
   frameId?: string;
+  frameIndex?: number;
   paneId?: string;
+  visibility?: MatchVisibilityStatus;
+  inViewport?: boolean;
+  distanceFromActive?: number;
+  isDisabled?: boolean;
+  isCompleted?: boolean;
+}
+
+export type RoutineStopReason =
+  | 'target_absent'
+  | 'no_effect_twice'
+  | 'quiz_detected'
+  | 'url_outside_scope'
+  | 'max_iterations'
+  | 'budget_reached'
+  | 'handoff_required'
+  | 'review_required'
+  | 'user_stopped'
+  | 'completed';
+
+export interface RoutineStepSpec {
+  action: 'scroll_to' | 'click' | 'wait' | 'press_key';
+  text?: string;
+  nth?: number;
+  ref_id?: number;
+  position?: 'top' | 'middle' | 'bottom' | 'next_page' | 'prev_page';
+  pane?: string;
+  value?: string;
+  wait_ms?: number;
+}
+
+export interface RunRoutineArgs {
+  name?: string;
+  steps: RoutineStepSpec[];
+  until?: RoutineStopReason[];
+  max_iterations?: number;
+  url_scope_prefix?: string;
+}
+
+export interface RoutineIterationRecord {
+  iteration: number;
+  heading: string;
+  effect: ActionEffectKind;
+  detail: string;
+  timestamp: number;
+}
+
+export interface RoutineProgressState {
+  routineId: string;
+  name: string;
+  running: boolean;
+  currentIteration: number;
+  maxIterations: number;
+  completedPages: number;
+  stopReason?: RoutineStopReason;
+  iterations: RoutineIterationRecord[];
+}
+
+export interface RoutineResult {
+  completedIterations: number;
+  completedPages: number;
+  stopReason: RoutineStopReason;
+  detail: string;
+  iterations: RoutineIterationRecord[];
+}
+
+export interface BudgetPauseState {
+  pauseId: string;
+  sessionTotalTokens: number;
+  budgetCap: number;
+  percentUsed: number;
+  extensionAmount: number;
+  reason: 'session_cap' | 'task_cap';
+  pausedAt: number;
 }
 
 export interface FindOnPageResult {
@@ -502,6 +643,7 @@ export type AgentTaskStatus =
   | 'running'
   | 'awaiting_review'
   | 'awaiting_handoff'
+  | 'awaiting_budget'
   | 'rate_limited'
   | 'completed'
   | 'error'
@@ -515,7 +657,8 @@ export interface TimelineStepItem {
     | 'read_section'
     | 'inspect_crop'
     | 'find_on_page'
-    | 'scroll_to';
+    | 'scroll_to'
+    | 'run_routine';
   refId?: number;
   label: string;
   coords?: { cx: number; cy: number };
@@ -524,6 +667,12 @@ export interface TimelineStepItem {
 }
 
 export type AgentMessageRole = 'user' | 'agent' | 'system';
+
+export interface TaskCompletionSummary {
+  taskTotalTokens: number;
+  taskLlmCalls: number;
+  routinePagesCompleted?: number;
+}
 
 export interface AgentMessage {
   id: string;
@@ -534,6 +683,8 @@ export interface AgentMessage {
   model?: GeminiModelId;
   /** Tokens consumed on this turn */
   turnTokens?: number;
+  /** Per-task totals displayed on completion messages */
+  taskSummary?: TaskCompletionSummary;
   /** Optional structured batch steps for expandable editorial timeline cards */
   steps?: TimelineStepItem[];
   /** Severity for system/status notices */
@@ -605,11 +756,14 @@ export interface SessionState {
   activeTabId: number | null;
   activeTabDomain: string | null;
   activeTabTitle: string | null;
+  activeSiteArchetype?: SiteArchetype;
   tabGroupId: number | null;
   debuggerAttached: boolean;
   messages: AgentMessage[];
   pendingReview: ReviewRequest | null;
   pendingHandoff: HumanHandoffState | null;
+  pendingBudgetPause?: BudgetPauseState | null;
+  routineProgress?: RoutineProgressState | null;
   metrics: TokenMetrics;
   lastError?: string;
 }
@@ -636,6 +790,8 @@ export type PortMessageToBackground =
   | { type: 'SUBMIT_REVIEW_DECISION'; payload: ReviewResponse }
   | { type: 'RESUME_HANDOFF'; payload: { handoffId: string } }
   | { type: 'CANCEL_HANDOFF'; payload: { handoffId: string } }
+  | { type: 'CONTINUE_BUDGET'; payload: { pauseId: string; extraTokens?: number } }
+  | { type: 'STOP_BUDGET'; payload: { pauseId: string } }
   | { type: 'VERIFY_API_KEY'; payload: Omit<ApiKeyConfig, 'isVerified' | 'resolvedProvider' | 'verifiedAt'> }
   | { type: 'SAVE_PROFILE_VAULT'; payload: ProfileVault }
   | { type: 'SAVE_USER_PREFS'; payload: Partial<UserPreferences> }

@@ -160,6 +160,26 @@ export function useExtensionState() {
     send({ type: 'STOP_TASK' });
   }, [send]);
 
+  const continueBudget = useCallback(
+    (pauseId: string, extraTokens?: number) => {
+      send({
+        type: 'CONTINUE_BUDGET',
+        payload: { pauseId, extraTokens },
+      });
+    },
+    [send]
+  );
+
+  const stopBudget = useCallback(
+    (pauseId: string) => {
+      send({
+        type: 'STOP_BUDGET',
+        payload: { pauseId },
+      });
+    },
+    [send]
+  );
+
   const updateProfile = useCallback(
     async (next: ProfileVault) => {
       setProfile(next);
@@ -226,6 +246,8 @@ export function useExtensionState() {
     updateMode,
     startTask,
     stopTask,
+    continueBudget,
+    stopBudget,
     resetTokenCounter,
     transcribeVoice,
     isTranscribingVoice,

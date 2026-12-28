@@ -1,101 +1,104 @@
-# Jumavoy v2.0 Master Plan — Long-Context Comprehension, Voice-to-Task, Token Bar & Open-Source Release
+# Jumavoy v2.1 Fix Plan: Repetitive Multi-Page Tasks (IBM Module Failure)
 
-## 1. Forensic Diagnosis: Why Google Forms Took 1 Second, While Complex Scrollable Sites Struggled
+## 1. What happened
 
-Live testing exposed **five exact engineering bottlenecks** that explain both why single-page forms execute in ~1 second and why deep, scrollable, multi-container web applications stalled:
+Task: *"complete this module, click I've checked it out at the end of each page, do quizzes"*.
 
-| # | Symptom Observed in Live Testing | Exact Root Cause in Codebase |
+Result: 24 turns, **66.1k tokens (132% of the 50k cap)**, RPM saturated at 12/12, and only **1 page confirmed advanced** (turn 1). Every other turn either searched, clicked something that didn't exist anymore, or clicked something that did nothing.
+
+| Turns | Pattern in the log | Turns spent |
 | :--- | :--- | :--- |
-| **1** | Clicks dispatched to negative coordinates (`@220,-168`, `@672,-268`) | **Negative / Occluded Click Coordinates:** In `actionExecutor.ts`, `DOM.scrollIntoViewIfNeeded` inside nested sticky headers/containers left target `cy < 0` (above viewport). `Input.dispatchMouseEvent` clicked outside the viewport with no bounds check and no JS `.click()` fallback. |
-| **2** | `Scroll 500px` repeated 20+ times in a row with zero progress | **Inner Scroll Container & Cross-Origin Iframe (OOPIF) Blindness:** Complex SPAs and embedded apps lock `window.scrollY` at `0/0px` and scroll inside an inner `overflow-y: auto` `<div>` or a **cross-origin `<iframe>`**. Single-target `DOMSnapshot` misses cross-origin iframes, and `mouseWheel` lacked inner-container detection and a `0px`-movement circuit breaker. |
-| **3** | Clicking the wrong repeated button or re-reading top header text via `read_section(MAIN)` | **"Button-Only Tunnel Vision" (Missing Prose & Card Context):** `spatialDistiller.ts` dropped non-heading text (`<span>`, `<p>`, status badges like `"Completed"` vs `"Not started"`), leaving identical `[btn "Go to activity"]` entries without parent card context. Meanwhile `read_section(MAIN)` always sliced chars `0..1400` from the **top** of `<main>`, ignoring scroll position. |
-| **4** | Ref IDs climbed past `[1600]` while offscreen targets stayed hidden | **No Whole-Page Map or `find_on_page` Tool:** Without a global section outline or DOM search tool, the model had to scroll 500px at a time blindly instead of jumping directly to the target section. |
-| **5** | Real turns consumed `3,100 – 4,160` tokens despite `<=1,800` text estimate | **Uncapped Gemini Thinking Tokens + Tool Schema Overhead:** Gemini Flash dynamic `thinkingTokenCount` added `1,200–2,200` hidden reasoning tokens per turn because `thinkingConfig.thinkingBudget` wasn't bounded, and tool schemas (~620 tokens) weren't included in local estimates. |
+| 1 | Click `[16]` at `@708,450`: worked | 1 |
+| 2, 11–13 | Clicks at **negative coordinates** (`@708,-41`, `-107`, `-88`) | 4 |
+| 3–5, 7, 9, 14–15, 17, 19, 21, 24 | `find_on_page` repeated, mostly the **same query** ("checked" x5, "checked it out" x3) | 12 |
+| 6, 8, 10, 16, 18, 20, 22 | Clicks on refs from search results (`[126]` x3, `[101]`, `[185]`, `[524]`, `[175]`) **failed: element not found** | 7 |
 
----
+## 2. Root causes (confirmed in code)
 
-## 2. Solution Architecture: Deep Page Comprehension & Token Optimization
+| # | Root cause | Where | Effect in the log |
+| :--- | :--- | :--- | :--- |
+| **R1** | **Search results return refs that can't be clicked.** `findOnPage` attaches refIds from the *current* snapshot by loose text matching. The next turn takes a *new* snapshot, and offscreen elements in pane S2 are culled by the 950-token budget, so those refs don't exist anymore. `executeMacroBatch` only resolves refs from the current snapshot, so it fails with `element_not_found`. | `actionExecutor.ts` L1054–1064, L752–768 | 7 failed clicks after "successful" searches |
+| **R2** | **Duplicate hidden buttons.** The module renders several "I’ve checked it out!" buttons (5 matches): previous pages, collapsed pages, or pages that are already done. `find_on_page` doesn't report visibility, enabled state, or which one belongs to the active page, so the model kept choosing the wrong one. | `frameBridge.ts` `findOnPageAcrossFrames` | `[35]` clicked 3 times; the page never advanced |
+| **R3** | **Untrusted clicks inside iframes.** For iframe (OOPIF) elements, the click path *always* uses a synthetic DOM `.click()`. LMS players often ignore events where `isTrusted === false`. Also, `refreshElementCenter` can't resolve synthetic iframe node IDs, so it reuses stale snapshot coordinates, which is where the negative `y` values come from. CDP `Input.dispatchMouseEvent` at correct top-level coordinates *does* reach iframe content as a trusted click. | `actionExecutor.ts` L783–815 | Clicks marked "done" with no effect |
+| **R4** | **No check that a click did anything.** A click is reported as `done` as soon as the event is sent. The model gets no signal like "nothing changed", so it keeps retrying blind. | `executeMacroBatch` | Repeated identical clicks |
+| **R5** | **Curly apostrophe mismatch.** The page uses `’` (U+2019). The model searched with `'` (ASCII) and got 0 matches. | `findOnPageAcrossFrames` | Turn 3 wasted |
+| **R6** | **No loop detection.** Identical tool calls with no page change aren't detected, so the 24-turn cap is the only stop. | `orchestrator.ts` | 12 repeated searches |
+| **R7** | **Flash escalation never happens.** The key verifier's Flash fallback list contains the Lite model, and any non-404 probe error falls back to the Lite model. So the "Flash" slot resolves to Flash-Lite, and turn 1, failure recovery, and quizzes all run on the weakest model. | `keyVerifier.ts` L134–150, `constants.ts` `FLASH_MODEL_CANDIDATES` | All 24 turns show `flash-lite` |
+| **R8** | **Token budget isn't enforced.** The bar turns red, but nothing pauses the task at 100%. | `orchestrator.ts` | Continued to 132% |
+| **R9** | **Fixed overhead per turn is too large.** 9 tool declarations with long descriptions plus a 491-token system prompt are re-sent every turn. Real usage was **2.4k–3.7k per turn**, against a target of ≤1.8k. | `toolDeclarations.ts`, `systemPrompt.ts` | ~1k tokens of overhead x 24 turns |
+| **R10** | **One LLM call per page for a mechanical loop.** "Scroll to the bottom, click X, wait, repeat" needs no reasoning after the first page, but every iteration costs a full turn. | Architecture | 24+ calls for a 10-page module |
 
-### Six Core Engine Upgrades
+## 3. Fix architecture
 
-1. **Universal All-Frames & Cross-Origin Iframe Perception (`all_frames: true` + CDP Flatten)**
-   - Adds a lightweight `all_frames: true` frame collector alongside CDP `Target.setAutoAttach({ flatten: true })`.
-   - Maps interactive elements, scrollable containers, and visible prose inside nested cross-origin `<iframe>`s into top-level viewport coordinates and routes fallback clicks/scrolls to the owning frame.
+```mermaid
+flowchart TD
+    P["User prompt"] --> F["Turn 1 on Flash: understand the page and identify the routine"]
+    F -->|"run_routine(steps, until)"| R["Local Routine Executor (0 LLM tokens per page)"]
+    R --> T["Text-targeted action: find a visible, enabled match near the active section"]
+    T --> C["Trusted CDP click at fresh coordinates (inside iframes too)"]
+    C --> V{"Effect verified? (DOM, URL, or heading changed)"}
+    V -->|"Yes"| R
+    V -->|"No change, target missing, or quiz detected"| H["Return control to the LLM with an exact reason"]
+    H --> Q["Flash handles quiz or recovery"] --> R
+    R -->|"Done or limit reached"| D["complete_task"]
+    G["Guards: loop detector, progress tracker, token budget stop"] -.-> F & R & H
+```
 
-2. **Parent Card Context Binding (`ctx="..."`) + Viewport Prose Digest**
-   - **Card Context Disambiguation:** Repeating action buttons (`"Go to activity"`, `"Apply"`, `"Continue"`, `"Select"`, `"Start"`) inherit concise context from their enclosing card/row/list-item (`article`, `li`, `tr`, `[role="listitem"]`):
-     ```text
-     [14] btn "Go to activity" ctx="Module 1: Cloud Overview · Completed" @672,210
-     [15] btn "Go to activity" ctx="Module 3: Cloud Deployment Models · Not started" (pri) @672,490
-     ```
-   - **Visible Viewport Prose Digest (`[VIEWPORT_TEXT]`):** Reserves `~180–220` tokens in `<PAGE_STATE>` for deduplicated visible paragraphs, prompts, status labels, and instructions currently on screen.
-   - **Viewport-Aware `read_section`:** Upgrades `read_section` to support `scope: "viewport" | "element" | "full_outline"` + pagination chunks so reading `MAIN` reads what is **currently visible at the active scroll offset**, never stuck at character 0.
+### A. Make every ref clickable (fixes R1, R5)
+1. **Persistent Element Registry** (per task, keyed by refId). Stores `{ backendNodeId | frame locator, text, role, frameId, paneId, last rect }` for **every element the model has ever been shown**, including `find_on_page` and `read_section` results. The executor resolves refs from the registry, not just the current snapshot, and re-locates the element live before acting.
+2. **Text-targeted actions.** `click`/`fill` accept `{ text, nth?, near_ref? }` as well as `ref_id`, and are resolved at execution time. This removes the "ref went stale between turns" class of bugs entirely.
+3. **Unicode-normalized search.** Fold `’ ‘ ' ʼ`, `“ ” "`, en/em dashes, NBSP, and case before comparing.
 
-3. **Whole-Page Document Outline & Scroll-Container Map (`[PAGE_OUTLINE]`)**
-   - Adds a compact `~90-token` global header to `<PAGE_STATE>` listing:
-     - **Active Scrollable Panes:** `SCROLL_PANES: [S1] div#content-pane @640,450 (1200/5400px, 22%)`
-     - **Full-Page Landmarks (including offscreen `y` offsets):** `OUTLINE: y:120 "Completed (2)" | y:1480 "Cloud Deployment Models" | y:3100 "Summary"`
+### B. Choose the right element and click it for real (fixes R2, R3)
+4. **Visibility-ranked `find_on_page`.** Each match reports `visible | hidden | disabled | offscreen`, its in-viewport status, and its distance from the active section. Hidden and disabled matches are filtered out by default, and the **best actionable match** is returned first, with `[n]` refs already registered.
+5. **Trusted iframe clicks.** Scroll the element into view *inside its frame*, re-read its live rect, map it to top-level viewport coordinates, and dispatch CDP `Input.dispatchMouseEvent`. The synthetic `.click()` is a last resort, and the result reports when it was used.
 
-4. **Instant Jump Tools: `find_on_page` & `scroll_to`**
-   - **`find_on_page({ query })`:** Searches all text & interactive labels across the entire DOM (including inner scroll containers, Shadow DOM, and iframes) in `<25ms`, returning ranked matches with `ref_id`, surrounding context, and `y` position.
-   - **`scroll_to({ ref_id | text | pane_id | position })`:** Programmatically scrolls the exact inner scrollable ancestor (`overflow-y: auto/scroll`) to bring any match, section, or `top`/`bottom`/`50%` offset into the center of the viewport in **1 turn**.
+### C. Verify, then decide (fixes R4, R6)
+6. **Click effect verification.** Before and after each click, compare a cheap page signature: URL, active heading, scroll height of the active pane, a hash of the target's text and attributes, mutation count, and focus. Report `EFFECT: navigated | content_changed | no_change`. The second consecutive `no_change` on the same target becomes a hard tool note.
+7. **Loop and progress guards.** Fingerprint each turn as `tool + normalized args + page signature`.
+   - **Repeat 2:** inject a note listing what already failed.
+   - **Repeat 3:** escalate to Flash.
+   - **Repeat 4:** pause and ask the user.
 
-5. **Dead-Scroll Circuit Breaker & Verified Hybrid Clicks**
-   - **Measured Inner-Container Scrolling:** Automatically targets the deepest scrollable container (`scrollHeight > clientHeight + 4`), measures `actualMovedPx = afterScrollTop - beforeScrollTop`, and returns `SCROLL_BOUNDARY_REACHED (0px moved)` when at the end. Blocks repeated same-direction `0px` scrolls after 2 attempts.
-   - **Zero Negative-Coordinate Clicks:** Scrolls all ancestor containers into view, verifies `0 <= cx <= clientWidth` and `0 <= cy <= clientHeight`, checks `document.elementFromPoint(cx, cy)` for sticky-header occlusion, and falls back to direct in-frame DOM `.click()` when hardware coordinates are occluded or offscreen.
+   Progress means a new URL, a new outline heading, a changed progress %, or one fewer remaining target. If there's no progress for 4 turns, the task pauses.
 
-6. **Real Token Optimization (`thinkingConfig` + Full Usage Accounting)**
-   - Configures `thinkingConfig: { thinkingBudget: 0 }` on routine `flash-lite` execution turns and `thinkingConfig: { thinkingBudget: 256 }` on `flash` planning/recovery turns.
-   - Accounts for tool declaration tokens (`~620` tok) and `thoughtsTokenCount` so real billed tokens drop from `~4,000t` to `~1,100–1,750t` per turn.
+### D. Run repetitive work locally (fixes R10, the main token saver)
+8. **`run_routine` tool.** The model sends the loop once, for example:
+   ```json
+   { "steps": [
+       { "action": "scroll_to", "position": "bottom", "pane": "active" },
+       { "action": "click", "text": "I’ve checked it out!" } ],
+     "until": ["target_absent", "no_effect_twice", "quiz_detected", "url_outside_course"],
+     "max_iterations": 30 }
+   ```
+   The executor loops locally with effect verification after each iteration and streams progress ("Page 4 done") to the side panel. It returns to the LLM only when a stop condition fires, for example a quiz page, which Flash then answers before resuming the routine.
 
----
+### E. Model and token discipline (fixes R7, R8, R9)
+9. **Fix Flash resolution.** The Flash slot must be a non-Lite model, otherwise it stays empty. If no Flash model is available, the UI says so. Escalate to Flash on turn 1, after any failed or no-effect turn, on loop repeat 3, and when a quiz is detected.
+10. **Enforce the budget.** At 100% of the cap, pause with a **Continue (+25k)** / **Stop** card. Add an optional per-task ceiling (default 40% of the cap) and per-task token totals in the summary.
+11. **Slim the fixed overhead.** Merge `find_on_page`, `scroll_to`, and `read_section` into fewer tools with short descriptions. Cut the system prompt to about 300 tokens. Target **≤1.6k real tokens per turn** (measured from `usageMetadata`, not estimated).
 
-## 3. Color-Coded Token Usage Bar (`0–50%` Green · `50–80%` Yellow · `80–100%` Red)
+## 4. Success metrics (on a local IBM-style replica fixture)
 
-Integrated directly below the prompt composer in `ComposerFooter.tsx` using Jumavoy's natural RGB palette (zero emojis, zero purple):
+The fixture includes an inner scroll pane, a cross-origin iframe, 5 duplicate buttons (4 hidden or done), curly apostrophes, `isTrusted`-guarded handlers, and 1 quiz page.
 
-- **`0% – 50%`:** Natural Forest Green (`#2E7D5B`)
-- **`50% – 80%`:** Warm Ochre / Amber Yellow (`#C98A24`)
-- **`80% – 100%+`:** Brick Alert Red (`#C23B3B`)
-- Displays smooth fill percentage, exact session token usage vs. configurable budget cap (default `50,000` tokens, customizable in Settings to `25k / 50k / 100k / 250k` with 1-click reset), last turn tokens, and live RPM pace.
+| Metric | Before (live log) | Target |
+| :--- | :--- | :--- |
+| LLM calls for 10 pages + 1 quiz | 24+ (incomplete) | **≤ 5** |
+| Total tokens | 66.1k (incomplete) | **≤ 12k** |
+| Pages completed | 1 | **10 / 10 + quiz** |
+| "Element not found" for any ref shown in the last 3 turns | 7 | **0** |
+| Clicks with no effect reported as success | ~8 | **0** (all labeled `no_change`) |
+| Identical action repeats before intervention | unlimited | **≤ 2** |
+| Turns on Flash-Lite when Flash was required | 24 | **0** |
+| Task stopped at budget cap | No (132%) | **Yes, at 100%** |
 
----
+## 5. Execution order
 
-## 4. Voice-to-Task: Speech-to-Text + Main-Point Summarizer
-
-1. **MV3 Side Panel Microphone Handshake (`public/mic-permission.html`):**
-   - Solves Chrome's MV3 Side Panel `Permission dismissed` quirk cleanly: on first click, if mic permission is `'prompt'`, opens a lightweight extension permission tab that requests `getUserMedia({ audio: true })` and auto-closes immediately once granted—unlocking direct Side Panel recording permanently.
-2. **Low-Token Multimodal Audio Capture & Summarization (`voiceTranscriber.ts`):**
-   - Records `audio/webm;codecs=opus` via `MediaRecorder` with a clean 5-bar live SVG audio level indicator and timer (plus optional live interim `webkitSpeechRecognition` preview).
-   - Sends compact Opus audio to Gemini Flash-Lite (**32 tokens/sec** — ~480 tokens for 15s of speech, supporting multilingual names, emails, phone numbers, and handles) with `thinkingBudget: 0` and structured JSON schema returning:
-     - `transcript` (verbatim speech-to-text)
-     - `mainPoints` (2–5 concise bulleted objectives)
-     - `actionPrompt` (clean, ready-to-run task prompt)
-3. **Voice Summary Review Card (`VoiceSummaryCard.tsx`):**
-   - Shows the **Main Points** summary + editable **Transcript** above the composer with **Run Task**, **Edit in Composer**, and an optional **Auto-Run Voice Tasks** setting.
-
----
-
-## 5. Open-Source GitHub Readiness, Security Hardening & Licensing
-
-- **License:** `LICENSE` (**MIT License**) — standard permissive open-source license with full warranty/liability disclaimer.
-- **Security & Zero-Leak Audit:**
-  - Automated regex + AST audit across the entire workspace ensuring **zero** API keys (`AIza...`, `AQ....`), personal emails, phone numbers, or handles exist anywhere in tracked files before `git init`.
-  - Hardened `.gitignore`, `SECURITY.md` (threat model, BYOK storage isolation, prompt-injection sandboxing, vulnerability reporting), and `PRIVACY.md` (Chrome Web Store zero-telemetry disclosure).
-- **Documentation & CI/CD:**
-  - Production `README.md`, `CONTRIBUTING.md`, and `.github/workflows/ci.yml` (runs secret scan, `tsc --noEmit`, `vitest run`, `npm run build`, and packages `jumavoy-extension.zip`).
-  - Clean Git repository initialization and publication via `gh` CLI (with explicit user confirmation before pushing public).
-
----
-
-## 6. Execution Sequence (6-Agent Team in `AGENTS.md`)
-
-1. **Step 1 — Freeze Shared Contracts (`src/shared/types.ts` & `constants.ts`)**
-2. **Step 2 — Parallel Build Wave:**
-   - **Agent 1 (`perception_engine_agent`):** Deep-DOM context, `all_frames` bridge, `[PAGE_OUTLINE]`, `find_on_page`, `scroll_to`, dead-scroll circuit breaker, hybrid click fallback.
-   - **Agent 2 (`voice_and_agent_loop_specialist`):** Gemini Audio STT + Main-Point Summarizer, `thinkingConfig` optimization, upgraded orchestrator.
-   - **Agent 3 (`ui_ux_engineer`):** Green/Yellow/Red Token Usage Bar, Mic recorder + `mic-permission.html` + Voice Summary Card.
-   - **Agent 4 (`oss_security_devops_agent`):** `LICENSE`, `SECURITY.md`, `PRIVACY.md`, `CONTRIBUTING.md`, `README.md`, `.gitignore`, `.github/workflows/ci.yml`.
-3. **Step 3 — QA Benchmark & Open-Source Release Wave:**
-   - **Agent 5 (`qa_benchmark_auditor`):** Long-page scroll/iframe/context tests, voice & token-bar tests, zero-secret scan.
-   - **Agent 6 (`engineering_manager`):** Final 8-Gate sign-off & supervised GitHub repository push.
+1. **Agent 5 (QA)** builds the replica fixture and writes failing tests for R1–R10 first.
+2. **Parallel wave:**
+   - **Agent 1** (cdp/content): A, B, and C6.
+   - **Agent 2** (agent loop): C7, D, and E.
+   - **Agent 3** (side panel): routine progress card, budget pause card, per-task totals.
+3. **Agent 5** reruns everything against the metrics table.
+4. **Agent 6** checks the gates, commits, and you do a live retest on the IBM module.

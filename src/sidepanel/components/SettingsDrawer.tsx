@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import {
   AlertCircle,
+  AlertTriangle,
   CheckCircle2,
   Eye,
   EyeOff,
@@ -122,12 +123,37 @@ export function SettingsDrawer({
               </button>
             </div>
             {apiConfig.resolvedProvider && (
-              <p className="mt-1 font-mono text-[10.5px] text-status-success">
-                Endpoint: {apiConfig.resolvedProvider}
-                {apiConfig.resolvedFlashLiteModel
-                  ? ` · ${apiConfig.resolvedFlashLiteModel}`
-                  : ''}
-              </p>
+              <div className="mt-1.5 space-y-1 font-mono text-[10.5px] text-status-success">
+                <p>Endpoint: {apiConfig.resolvedProvider}</p>
+                {(apiConfig.resolvedFlashLiteModel || apiConfig.resolvedFlashModel) && (
+                  <p className="text-ink-secondary break-all">
+                    {apiConfig.resolvedFlashLiteModel
+                      ? `Lite: ${apiConfig.resolvedFlashLiteModel}`
+                      : ''}
+                    {apiConfig.resolvedFlashLiteModel && apiConfig.resolvedFlashModel
+                      ? ' · '
+                      : ''}
+                    {apiConfig.resolvedFlashModel
+                      ? `Flash: ${apiConfig.resolvedFlashModel}`
+                      : ''}
+                  </p>
+                )}
+              </div>
+            )}
+
+            {apiConfig.isVerified && !apiConfig.resolvedFlashModel && (
+              <div
+                data-testid="no-flash-model-notice"
+                className="mt-2 rounded-sm border border-status-caution/40 bg-status-cautionTint px-2.5 py-2 text-[11.5px] text-status-caution flex items-start gap-2 leading-[1.4]"
+              >
+                <AlertTriangle
+                  className="w-3.5 h-3.5 shrink-0 mt-0.5"
+                  strokeWidth={1.5}
+                />
+                <span>
+                  No Flash model available on this key — complex planning and quiz turns will fall back to Flash-Lite.
+                </span>
+              </div>
             )}
           </div>
 
