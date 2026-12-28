@@ -21,7 +21,8 @@ export const FALLBACK_AGY_MODEL = 'gemini-4-hydrogen-low';
 export const DEFAULT_AGY_EFFORT = 'low';
 export const DEFAULT_STEP_LIMIT = 25;
 
-const INVALID_MODEL_RE = /invalid\s+model\s+selection/i;
+const MODEL_FALLBACK_RE =
+  /invalid\s+model\s+selection|quota\s+reached|third-party\s+quota|model\s+.*not\s+recognized|not\s+available/i;
 
 /**
  * Builds the exact CLI argument array for `agy`.
@@ -116,22 +117,29 @@ function extractConversationId(event) {
     event.conversationId ??
     event.session_id ??
     event.sessionId ??
+    event.step_update?.conversation_id ??
+    event.result?.conversation_id ??
     event.data?.conversation_id ??
     event.data?.conversationId;
   return typeof candidate === 'string' && candidate.trim().length > 0 ? candidate.trim() : null;
 }
 
+function getEventKind(event) {
+  return String(event?.event || event?.type || '').toLowerCase();
+}
+
 function isToolStepUpdate(event) {
   if (!event || typeof event !== 'object') return false;
-  if (event.type !== 'step_update') return false;
+  if (getEventKind(event) !== 'step_update') return false;
 
-  if (event.toolCall || event.tool_call || event.toolName || event.tool_name) {
+  const su = event.step_update && typeof event.step_update === 'object' ? event.step_update : event;
+  if (su.toolCall || su.tool_call || su.toolName || su.tool_name || su.tool_info) {
     return true;
   }
-  if (event.step?.toolCall || event.step?.tool_call || event.step?.toolName) {
+  if (su.step?.toolCall || su.step?.tool_call || su.step?.toolName) {
     return true;
   }
-  const kind = String(event.stepType || event.step_type || event.kind || event.category || '').toLowerCase();
+  const kind = String(su.stepType || su.step_type || su.kind || su.category || '').toLowerCase();
   if (kind.includes('tool') || kind.includes('mcp')) {
     return true;
   }
@@ -139,15 +147,17 @@ function isToolStepUpdate(event) {
 }
 
 function getStepDedupeId(event) {
+  const su = event.step_update && typeof event.step_update === 'object' ? event.step_update : event;
   const id =
-    event.toolCallId ??
-    event.tool_call_id ??
-    event.callId ??
-    event.call_id ??
-    event.stepId ??
-    event.step_id ??
-    event.toolCall?.id ??
-    event.tool_call?.id;
+    su.toolCallId ??
+    su.tool_call_id ??
+    su.callId ??
+    su.call_id ??
+    su.stepId ??
+    su.step_id ??
+    su.step_index ??
+    su.toolCall?.id ??
+    su.tool_call?.id;
   return typeof id === 'string' || typeof id === 'number' ? String(id) : null;
 }
 
@@ -248,19 +258,19 @@ export class AgyRunner {
       onEvent,
     });
 
-    // Automatic fallback from gemini-helium-low -> gemini-4-hydrogen-low on invalid model selection
+    // Automatic fallback from gemini-helium-low (or any third-party/unavailable model) -> gemini-4-hydrogen-low
     if (
       !firstAttempt.ok &&
       !firstAttempt.stopped &&
       !firstAttempt.pausedAtStepLimit &&
-      model === DEFAULT_AGY_MODEL &&
-      INVALID_MODEL_RE.test(firstAttempt.errorText || '')
+      model !== FALLBACK_AGY_MODEL &&
+      MODEL_FALLBACK_RE.test(firstAttempt.errorText || '')
     ) {
       onEvent?.({
         type: 'model_fallback',
-        fromModel: DEFAULT_AGY_MODEL,
+        fromModel: model,
         toModel: FALLBACK_AGY_MODEL,
-        reason: 'invalid model selection',
+        reason: firstAttempt.errorText || 'model unavailable or quota reached',
       });
 
       this.lastRunOptions.model = FALLBACK_AGY_MODEL;
@@ -357,12 +367,13 @@ export class AgyRunner {
           this.activeConversationId = convId;
         }
 
-        if (event.type === 'result') {
-          lastResultEvent = event;
-          if (event.is_error || event.error) {
-            emittedErrorText += ` ${String(event.error || event.result || '')}`;
+        const evKind = getEventKind(event);
+        if (evKind === 'result') {
+          lastResultEvent = event.result && typeof event.result === 'object' ? event.result : event;
+          if (lastResultEvent.is_error || lastResultEvent.error || lastResultEvent.status === 'ERROR') {
+            emittedErrorText += ` ${String(lastResultEvent.error || lastResultEvent.response || '')}`;
           }
-        } else if (event.type === 'error') {
+        } else if (evKind === 'error') {
           emittedErrorText += ` ${String(event.message || event.error || '')}`;
         }
 
@@ -429,7 +440,8 @@ export class AgyRunner {
           !this.stopRequested &&
           !this.pausedAtStepLimit &&
           code === 0 &&
-          !lastResultEvent?.is_error;
+          !lastResultEvent?.is_error &&
+          lastResultEvent?.status !== 'ERROR';
 
         finish({
           ok,

@@ -474,10 +474,16 @@ export class BridgeClient {
       }
 
       case 'task_complete': {
+        const resObj =
+          msg.result && typeof msg.result === 'object'
+            ? (msg.result as Record<string, unknown>)
+            : null;
         const resultText =
           typeof msg.result === 'string' && msg.result.trim()
             ? msg.result.trim()
-            : null;
+            : typeof resObj?.response === 'string' && resObj.response.trim()
+              ? resObj.response.trim()
+              : null;
         if (resultText && !this.activeAgentMessageId) {
           await sessionManager.appendMessage({
             id: makeId('agent'),
@@ -538,9 +544,20 @@ export class BridgeClient {
   }
 
   private async handleAgyEvent(event: Record<string, unknown>): Promise<void> {
+    const su =
+      event.step_update && typeof event.step_update === 'object'
+        ? (event.step_update as Record<string, unknown>)
+        : null;
+    const resObj =
+      event.result && typeof event.result === 'object'
+        ? (event.result as Record<string, unknown>)
+        : null;
+
     const convId =
       (typeof event.conversation_id === 'string' && event.conversation_id) ||
       (typeof event.conversationId === 'string' && event.conversationId) ||
+      (typeof su?.conversation_id === 'string' && su.conversation_id) ||
+      (typeof resObj?.conversation_id === 'string' && resObj.conversation_id) ||
       null;
 
     const patch: Partial<import('../shared/types').SessionState> = {};
@@ -554,7 +571,62 @@ export class BridgeClient {
       await sessionManager.patch(patch);
     }
 
-    const eventType = String(event.type ?? '').toLowerCase();
+    const eventType = String(event.event ?? event.type ?? '').toLowerCase();
+
+    // Handle live agy stream-json step_update events
+    if (eventType === 'step_update' && su) {
+      const stepType = String(su.step_type ?? '').toLowerCase();
+      if (stepType === 'agent_response' && typeof su.text_delta === 'string' && su.text_delta) {
+        if (!this.activeAgentMessageId) {
+          const msgId = makeId('agent');
+          this.activeAgentMessageId = msgId;
+          await sessionManager.appendMessage({
+            id: msgId,
+            role: 'agent',
+            text: su.text_delta,
+            timestamp: Date.now(),
+          });
+        } else {
+          const existing = sessionManager
+            .getState()
+            .messages.find((m) => m.id === this.activeAgentMessageId);
+          await sessionManager.updateMessage(this.activeAgentMessageId, {
+            text: `${existing?.text ?? ''}${su.text_delta}`,
+          });
+        }
+        return;
+      }
+      if (stepType === 'tool' && su.state === 'DONE' && typeof su.tool_name === 'string') {
+        const cleanTool = su.tool_name.replace(/^mcp_mybrowser_/i, '');
+        await sessionManager.appendMessage({
+          id: makeId('tool'),
+          role: 'agent',
+          text: `Executed ${cleanTool}`,
+          timestamp: Date.now(),
+        });
+        this.activeAgentMessageId = null;
+        return;
+      }
+    }
+
+    // Handle terminal result event
+    if (eventType === 'result' && resObj) {
+      const finalResp = typeof resObj.response === 'string' ? resObj.response.trim() : '';
+      if (finalResp) {
+        if (!this.activeAgentMessageId) {
+          await sessionManager.appendMessage({
+            id: makeId('agent'),
+            role: 'agent',
+            text: finalResp,
+            timestamp: Date.now(),
+          });
+        } else {
+          await sessionManager.updateMessage(this.activeAgentMessageId, { text: finalResp });
+        }
+      }
+      return;
+    }
+
     const text = extractEventText(event);
 
     if (
