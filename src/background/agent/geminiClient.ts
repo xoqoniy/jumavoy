@@ -1,4 +1,9 @@
-import { FunctionCallingConfigMode, type Part, type ThinkingConfig } from '@google/genai';
+import {
+  FunctionCallingConfigMode,
+  ThinkingLevel,
+  type Part,
+  type ThinkingConfig,
+} from '@google/genai';
 import type {
   ApiKeyConfig,
   GeminiModelId,
@@ -15,10 +20,14 @@ import { getAlternateModel } from './modelRouter';
 
 /**
  * Bounds hidden Gemini reasoning tokens so real billed usage stays lean:
- *  - Flash-Lite routine execution turns: thinkingBudget = 0 (disabled)
- *  - Flash planning / recovery turns:    thinkingBudget = 256 (compact reasoning)
+ *  - Gemini 3+ models: thinkingLevel = LOW (Gemini 3 rejects legacy numeric thinkingBudget with 400 INVALID_ARGUMENT)
+ *  - Gemini 2.5 Flash-Lite: thinkingBudget = 0 (disabled)
+ *  - Gemini 2.5 Flash:      thinkingBudget = 256 (compact reasoning)
  */
 export function computeThinkingConfig(model: GeminiModelId): ThinkingConfig {
+  if (/^gemini-(?:[3-9]|\d{2,})/i.test(model)) {
+    return { thinkingLevel: ThinkingLevel.LOW };
+  }
   return isFlashLiteModel(model) ? { thinkingBudget: 0 } : { thinkingBudget: 256 };
 }
 
@@ -59,6 +68,7 @@ export async function invokeGeminiTurn(req: GeminiTurnRequest): Promise<GeminiTu
 
   let activeModel: GeminiModelId = req.model;
   let attempt = 0;
+  let omitThinkingConfig = false;
 
   while (true) {
     if (req.signal?.aborted) {
@@ -85,7 +95,7 @@ export async function invokeGeminiTurn(req: GeminiTurnRequest): Promise<GeminiTu
           systemInstruction: req.systemInstruction,
           temperature: 0.1,
           maxOutputTokens: 1024,
-          thinkingConfig: computeThinkingConfig(activeModel),
+          ...(omitThinkingConfig ? {} : { thinkingConfig: computeThinkingConfig(activeModel) }),
           tools: [{ functionDeclarations: JUMAVOY_TOOL_DECLARATIONS }],
           toolConfig: {
             functionCallingConfig: {
@@ -137,6 +147,17 @@ export async function invokeGeminiTurn(req: GeminiTurnRequest): Promise<GeminiTu
 
       const directive = ratePacer.computeRetryDirective(err, attempt);
       const errMsg = err instanceof Error ? err.message : String(err ?? '');
+      const isInvalidArg = /400|INVALID_ARGUMENT/i.test(errMsg);
+
+      if (isInvalidArg && !omitThinkingConfig) {
+        logger.warn(
+          'Gemini',
+          `${activeModel} rejected thinkingConfig (400 INVALID_ARGUMENT); retrying without thinkingConfig.`
+        );
+        omitThinkingConfig = true;
+        continue;
+      }
+
       const isModel404 =
         /404|not found|no longer available/i.test(errMsg);
 

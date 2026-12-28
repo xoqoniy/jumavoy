@@ -9,6 +9,7 @@ import { DEFAULT_FLASH_LITE_MODEL } from '../../shared/constants';
 import { estimateTokens } from '../../shared/tokenEstimator';
 import { logger } from '../../shared/logger';
 import { buildGenAIClient } from './keyVerifier';
+import { computeThinkingConfig } from './geminiClient';
 
 export interface ParsedVoiceSummary {
   transcript: string;
@@ -216,16 +217,29 @@ export async function transcribeAndSummarizeVoice(
     (async (input) => {
       const resolvedProvider = config.resolvedProvider ?? 'gemini-dev';
       const client = buildGenAIClient(config.apiKey, resolvedProvider, config.customBaseUrl);
-      const response = await client.models.generateContent({
-        model: input.model,
-        contents: [{ role: 'user', parts: input.parts }],
-        config: {
-          temperature: 0.1,
-          maxOutputTokens: 768,
-          thinkingConfig: { thinkingBudget: input.thinkingBudget },
-          responseMimeType: input.responseMimeType,
-        },
-      });
+      const callWithConfig = async (useThinking: boolean) =>
+        client.models.generateContent({
+          model: input.model,
+          contents: [{ role: 'user', parts: input.parts }],
+          config: {
+            temperature: 0.1,
+            maxOutputTokens: 768,
+            ...(useThinking ? { thinkingConfig: computeThinkingConfig(input.model) } : {}),
+            responseMimeType: input.responseMimeType,
+          },
+        });
+
+      let response;
+      try {
+        response = await callWithConfig(true);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err ?? '');
+        if (/400|INVALID_ARGUMENT/i.test(msg)) {
+          response = await callWithConfig(false);
+        } else {
+          throw err;
+        }
+      }
       return {
         text: response.text ?? '',
         usageMetadata: response.usageMetadata,

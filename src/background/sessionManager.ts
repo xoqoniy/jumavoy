@@ -12,9 +12,11 @@ import {
 } from '../shared/constants';
 import {
   loadExecutionMode,
+  loadPersistedTokenUsage,
   loadSessionState,
   loadUserPreferences,
   saveExecutionMode,
+  savePersistedTokenUsage,
   saveSessionState,
   saveUserPreferences,
 } from '../shared/storage';
@@ -28,9 +30,10 @@ export class SessionManager {
 
   async hydrate(): Promise<SessionState> {
     if (this.hydrated) return this.state;
-    const [savedMode, savedPrefs] = await Promise.all([
+    const [savedMode, savedPrefs, savedUsage] = await Promise.all([
       loadExecutionMode(),
       loadUserPreferences(),
+      loadPersistedTokenUsage(),
     ]);
     const savedSession = await loadSessionState(savedMode);
     this.userPrefs = savedPrefs;
@@ -39,6 +42,17 @@ export class SessionManager {
       mode: savedMode,
       metrics: {
         ...savedSession.metrics,
+        sessionTotalTokens: Math.max(
+          savedSession.metrics.sessionTotalTokens,
+          savedUsage.sessionTotalTokens
+        ),
+        apiCallsCount: Math.max(savedSession.metrics.apiCallsCount, savedUsage.apiCallsCount),
+        lastTurnInputTokens:
+          savedSession.metrics.lastTurnInputTokens || savedUsage.lastTurnInputTokens,
+        lastTurnOutputTokens:
+          savedSession.metrics.lastTurnOutputTokens || savedUsage.lastTurnOutputTokens,
+        lastTurnThoughtsTokens:
+          savedSession.metrics.lastTurnThoughtsTokens || savedUsage.lastTurnThoughtsTokens,
         sessionTokenBudgetCap:
           savedPrefs.tokenBudgetCap ?? savedSession.metrics.sessionTokenBudgetCap ?? DEFAULT_USER_PREFS.tokenBudgetCap,
       },
@@ -159,6 +173,13 @@ export class SessionManager {
       sessionTokenBudgetCap: this.userPrefs.tokenBudgetCap,
       apiCallsCount: 0,
     };
+    await savePersistedTokenUsage({
+      sessionTotalTokens: 0,
+      apiCallsCount: 0,
+      lastTurnInputTokens: 0,
+      lastTurnOutputTokens: 0,
+      lastTurnThoughtsTokens: 0,
+    }).catch(() => {});
     await this.updateMetrics(nextMetrics);
   }
 
@@ -175,9 +196,18 @@ export class SessionManager {
   }
 
   private async persist(): Promise<void> {
-    await saveSessionState(this.state).catch((err) => {
-      logger.warn('Session', 'Could not persist session state', err);
-    });
+    await Promise.all([
+      saveSessionState(this.state).catch((err) => {
+        logger.warn('Session', 'Could not persist session state', err);
+      }),
+      savePersistedTokenUsage({
+        sessionTotalTokens: this.state.metrics.sessionTotalTokens,
+        apiCallsCount: this.state.metrics.apiCallsCount,
+        lastTurnInputTokens: this.state.metrics.lastTurnInputTokens,
+        lastTurnOutputTokens: this.state.metrics.lastTurnOutputTokens,
+        lastTurnThoughtsTokens: this.state.metrics.lastTurnThoughtsTokens ?? 0,
+      }).catch(() => {}),
+    ]);
   }
 }
 

@@ -17,6 +17,7 @@ export const STORAGE_KEYS = {
   EXECUTION_MODE: 'jumavoy_execution_mode',
   SESSION_STATE: 'jumavoy_session_state',
   USER_PREFS: 'jumavoy_user_prefs',
+  TOKEN_USAGE: 'jumavoy_token_usage',
 } as const;
 
 export const DEFAULT_USER_PREFS: UserPreferences = {

@@ -90,6 +90,32 @@ export async function saveUserPreferences(prefs: UserPreferences): Promise<void>
   });
 }
 
+export interface PersistedTokenUsage {
+  sessionTotalTokens: number;
+  apiCallsCount: number;
+  lastTurnInputTokens: number;
+  lastTurnOutputTokens: number;
+  lastTurnThoughtsTokens: number;
+}
+
+export async function loadPersistedTokenUsage(): Promise<PersistedTokenUsage> {
+  const result = await chrome.storage.local.get(STORAGE_KEYS.TOKEN_USAGE);
+  const saved = result[STORAGE_KEYS.TOKEN_USAGE] as Partial<PersistedTokenUsage> | undefined;
+  return {
+    sessionTotalTokens: Math.max(0, Number(saved?.sessionTotalTokens ?? 0) || 0),
+    apiCallsCount: Math.max(0, Number(saved?.apiCallsCount ?? 0) || 0),
+    lastTurnInputTokens: Math.max(0, Number(saved?.lastTurnInputTokens ?? 0) || 0),
+    lastTurnOutputTokens: Math.max(0, Number(saved?.lastTurnOutputTokens ?? 0) || 0),
+    lastTurnThoughtsTokens: Math.max(0, Number(saved?.lastTurnThoughtsTokens ?? 0) || 0),
+  };
+}
+
+export async function savePersistedTokenUsage(usage: PersistedTokenUsage): Promise<void> {
+  await chrome.storage.local.set({
+    [STORAGE_KEYS.TOKEN_USAGE]: usage,
+  });
+}
+
 export async function saveSessionState(state: SessionState): Promise<void> {
   if (!chrome.storage?.session) return;
   await chrome.storage.session.set({

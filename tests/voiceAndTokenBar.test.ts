@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { ThinkingLevel } from '@google/genai';
 import { computeThinkingConfig } from '../src/background/agent/geminiClient';
 import {
   parseVoiceSummaryJson,
@@ -14,15 +15,15 @@ import { formatTokenCount } from '../src/sidepanel/components/TokenUsageBar';
 import type { ApiKeyConfig } from '../src/shared/types';
 
 describe('Gate 4, Gate 5 & Gate 6: ThinkingConfig, Token Usage Bar & Voice-to-Task Pipeline', () => {
-  it('computes bounded thinkingConfig budgets (0 on Flash-Lite, 256 on Flash)', () => {
+  it('computes Gemini-version-aware thinkingConfig (thinkingLevel LOW on Gemini 3+, thinkingBudget 0/256 on 2.5)', () => {
     expect(computeThinkingConfig('gemini-3.1-flash-lite-preview')).toEqual({
-      thinkingBudget: 0,
+      thinkingLevel: ThinkingLevel.LOW,
+    });
+    expect(computeThinkingConfig('gemini-3-flash-preview')).toEqual({
+      thinkingLevel: ThinkingLevel.LOW,
     });
     expect(computeThinkingConfig('gemini-2.5-flash-lite')).toEqual({
       thinkingBudget: 0,
-    });
-    expect(computeThinkingConfig('gemini-3-flash-preview')).toEqual({
-      thinkingBudget: 256,
     });
     expect(computeThinkingConfig('gemini-2.5-flash')).toEqual({
       thinkingBudget: 256,

@@ -5,6 +5,7 @@ import {
   ChevronDown,
   ChevronRight,
   Circle,
+  Copy,
   Loader2,
   Pause,
   X,
@@ -114,13 +115,39 @@ export function TimelineView({
 
 function MessageCard({ message }: { message: AgentMessage }) {
   const [expanded, setExpanded] = useState(true);
+  const [copied, setCopied] = useState(false);
+
+  const handleCopyPrompt = () => {
+    void navigator.clipboard?.writeText(message.text).then(() => {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    });
+  };
 
   if (message.role === 'user') {
     return (
       <div className="bg-surface-muted border border-border-hairline rounded-md px-3 py-2.5">
-        <p className="text-[10px] font-semibold uppercase tracking-[0.07em] text-ink-secondary mb-1">
-          Task Prompt
-        </p>
+        <div className="flex items-center justify-between gap-2 mb-1">
+          <p className="text-[10px] font-semibold uppercase tracking-[0.07em] text-ink-secondary">
+            Task Prompt
+          </p>
+          <button
+            type="button"
+            onClick={handleCopyPrompt}
+            title={copied ? 'Copied' : 'Copy prompt'}
+            aria-label={copied ? 'Copied prompt' : 'Copy prompt'}
+            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-sm text-[10.5px] text-ink-tertiary hover:text-ink-primary hover:bg-surface-elevated transition-colors"
+          >
+            {copied ? (
+              <>
+                <Check className="w-3 h-3 text-status-success" strokeWidth={1.75} />
+                <span className="text-status-success font-medium">Copied</span>
+              </>
+            ) : (
+              <Copy className="w-3 h-3" strokeWidth={1.5} />
+            )}
+          </button>
+        </div>
         <p className="text-[13px] font-medium text-ink-primary whitespace-pre-wrap">
           {message.text}
         </p>
@@ -146,12 +173,11 @@ function MessageCard({ message }: { message: AgentMessage }) {
   }
 
   const hasSteps = Boolean(message.steps && message.steps.length > 0);
-  const shortModel =
-    message.model === 'gemini-2.5-flash-lite'
+  const shortModel = message.model
+    ? message.model.toLowerCase().includes('lite')
       ? 'flash-lite'
-      : message.model === 'gemini-2.5-flash'
-        ? 'flash'
-        : undefined;
+      : 'flash'
+    : undefined;
 
   return (
     <div className="bg-surface-elevated border border-border-hairline rounded-md shadow-card overflow-hidden">
